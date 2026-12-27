@@ -1,6 +1,5 @@
 package com.hanxing.mifit;
 
-import android.app.Activity;
 import android.content.Intent;
 import android.content.ContentValues;
 import android.content.Context;
@@ -18,6 +17,11 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.activity.ComponentActivity;
+import androidx.compose.ui.platform.ComposeView;
+
+import org.json.JSONObject;
+
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
@@ -25,12 +29,12 @@ import java.util.ArrayList;
 import java.util.List;
 
 /** 单场详情：汇总卡片 + 曲线（联动游标）+ 地图 + 导出 FIT */
-public class DetailActivity extends Activity {
+public class DetailActivity extends ComponentActivity {
     public static Run pending;
     private Run r;
     private Context ctx;
     private LinearLayout chartsHost, mapHost;
-    private TextView mapLegend, trackStatus;
+    private TrackStatusState trackStatus;
     private Track track;
     private View kpiView;
     private double kgUsed;           // 这场用的体重 kg（0 = 没取到）
@@ -38,7 +42,7 @@ public class DetailActivity extends Activity {
     private double[] kgInfo;          // {kg, 称重秒}，秒=0 表示手动
     private final List<ChartView> charts = new ArrayList<ChartView>();
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private TextView expBtn;
+    private DetailBarState barState;
 
     public static void show(Context c, Run run) {
         pending = run;
@@ -61,29 +65,13 @@ public class DetailActivity extends Activity {
         // ---- 顶栏 ----
         LinearLayout head = new LinearLayout(ctx);
         head.setOrientation(LinearLayout.VERTICAL);
-        head.setBackground(Ui.glassBar(this, true));
-        head.setPadding(dp(16), dp(14), dp(16), dp(10));
-        LinearLayout titleRow = new LinearLayout(ctx);
-        titleRow.setOrientation(LinearLayout.HORIZONTAL);
-        titleRow.setGravity(Gravity.TOP);
-        LinearLayout tl = new LinearLayout(ctx);
-        tl.setOrientation(LinearLayout.VERTICAL);
-        tl.addView(Ui.tv(ctx, String.format("%.2f", r.dist / 1000.0) + " km · " + r.label(),
-                17, Ui.TXT, true));
-        TextView s = Ui.tv(ctx, MainActivity.timeText(r.start) + " 起 · " + MainActivity.durText(r.timer)
-                + (r.hasTrack() ? "" : " · 无轨迹"), 12, Ui.SUB, false);
-        s.setPadding(0, dp(3), 0, 0);
-        tl.addView(s);
-        titleRow.addView(tl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        TextView close = Ui.tv(ctx, "✕", 15, Ui.MID, false);
-        close.setGravity(Gravity.CENTER);
-        close.setBackground(Ui.glassCircle(ctx, false));
-        close.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { finish(); }
-        });
-        titleRow.addView(close, new LinearLayout.LayoutParams(dp(32), dp(32)));
-        head.addView(titleRow);
-        head.addView(Ui.divider(ctx));
+        head.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+        head.addView(DetailCompose.headerView(this,
+                String.format(java.util.Locale.US, "%.2f", r.dist / 1000.0) + " km · " + r.label(),
+                MainActivity.timeText(r.start) + " 起 · " + MainActivity.durText(r.timer),
+                new DetailCloseAction() {
+                    @Override public void close() { finish(); }
+                }));
         root.addView(head);
 
         // ---- 内容 ----
@@ -97,9 +85,9 @@ public class DetailActivity extends Activity {
             body.addView(dynamicGrid());
         }
 
-        trackStatus = Ui.tv(ctx, r.hasTrack() ? "正在解码逐点轨迹…" : "这一场没有逐点轨迹文件", 12.5f, Ui.SUB, false);
+        trackStatus = new TrackStatusState("正在取逐点轨迹…");
         body.addView(sectionTitle("曲线", ""));
-        body.addView(trackStatus);
+        body.addView(DetailCompose.trackStatusView(this, trackStatus));
         chartsHost = new LinearLayout(ctx);
         chartsHost.setOrientation(LinearLayout.VERTICAL);
         body.addView(chartsHost);
@@ -108,9 +96,6 @@ public class DetailActivity extends Activity {
         mapHost = new LinearLayout(ctx);
         mapHost.setOrientation(LinearLayout.VERTICAL);
         body.addView(mapHost);
-        mapLegend = Ui.tv(ctx, "", 11, Ui.SUB, false);
-        mapLegend.setPadding(0, dp(6), 0, 0);
-        body.addView(mapLegend);
 
         body.addView(note());
         sc.addView(body);
@@ -120,55 +105,179 @@ public class DetailActivity extends Activity {
         LinearLayout barWrap = new LinearLayout(ctx);
         barWrap.setOrientation(LinearLayout.VERTICAL);
         barWrap.setBackground(Ui.glassBar(this, false));
-        barWrap.addView(Ui.divider(ctx));
-        LinearLayout bar = new LinearLayout(ctx);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setPadding(dp(16), dp(10), dp(16), dp(10));
-        final TextView gb = Ui.btn(ctx, Garm.hasToken(ctx) ? "上传 Garmin" : "登录佳明", false);
-        if (!Garm.hasToken(ctx)) gb.setText("登录佳明");
-        gb.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) {
-                android.util.Log.i("mfit", "garmin click token=" + Garm.hasToken(ctx));
-                if (Garm.hasToken(ctx)) doUpload(gb);
-                else askLogin(gb);
+        barState = new DetailBarState(
+                Garm.hasToken(ctx) ? "上传 Garmin" : "登录佳明",
+                "导出这一场");
+        barWrap.addView(DetailCompose.bottomBarView(this, barState, new DetailBarActions() {
+            @Override public void garmin() {
+                Lg.i("mfit", "garmin click token=" + Garm.hasToken(ctx));
+                if (Garm.hasToken(ctx)) doUpload();
+                else askLogin();
             }
-        });
-        expBtn = Ui.btn(ctx, "导出这一场", true);
-        expBtn.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { export(); }
-        });
-        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        glp.rightMargin = dp(8);
-        bar.addView(gb, glp);
-        bar.addView(expBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        barWrap.addView(bar);
+
+            @Override public void export() { DetailActivity.this.export(); }
+        }));
         root.addView(barWrap);
-        expBtn.post(new Runnable() {
-            public void run() {
-                int[] loc = new int[2];
-                expBtn.getLocationOnScreen(loc);
-                android.util.Log.i("mfit", "btn at " + loc[0] + "," + loc[1] + " size "
-                        + expBtn.getWidth() + "x" + expBtn.getHeight());
-            }
-        });
 
         setContentView(root);
         Edge.setup(this, root, head, barWrap);
+        Edge.applyColumnWidth(this, root);
+        LiquidGlass.wrapBar(barWrap, 0, 18);
 
-        if (r.hasTrack()) loadTrack();
+        if (r.hasTrack()) loadTrack(); else loadCloudTrack();
     }
 
     @Override
-    public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
-        android.util.Log.i("mfit", "touch a=" + ev.getActionMasked() + " " + ev.getX() + "," + ev.getY()
-                + " h=" + getWindow().getDecorView().getHeight());
-        return super.dispatchTouchEvent(ev);
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        View root = findViewById(android.R.id.content);
+        if (root instanceof ViewGroup && ((ViewGroup) root).getChildCount() > 0) {
+            Edge.applyColumnWidth(this, ((ViewGroup) root).getChildAt(0));
+        }
     }
 
     private void toast(String s) { Toast.makeText(ctx, s, Toast.LENGTH_SHORT).show(); }
 
     // ---------- 轨迹 ----------
+    // ---------- 云端轨迹 ----------
+    private void loadCloudTrack() {
+        new Thread(new Runnable() {
+            public void run() {
+                Track t = null;
+                String err = null;
+                double kg = 0;
+                long kgTs = 0;
+                try {
+                    if (r.sid == null || r.sid.length() == 0) throw new Exception("这场没有云端编号");
+                    final String cacheKey = TrkCache.activityKey(r);
+                    JSONObject rep = r.rep;
+                    int proto = rep == null ? 0 : rep.optInt("proto_type", 0);
+                    int tz = rep == null ? 0 : rep.optInt("timezone", 0);
+                    long ts = rep == null ? r.start : rep.optLong("time", r.start);
+                    // 先看本机缓存：同一场第二次打开不用再联网
+                    byte[] rec = TrkCache.get(ctx, cacheKey, Fds.RECORD);
+                    byte[] gps = TrkCache.get(ctx, cacheKey, Fds.GPS);
+                    // 有的场次本来就没有 GPS 文件（室内 / 力量 / 球类），云端会 404；
+                    // 两个文件分开取，缺一个不算整场失败
+                    if (rec == null || gps == null) {
+                        Cloud cl = CloudStore.load(ctx);
+                        if (cl == null || !cl.logged()) throw new Exception("先在「我的」里登录小米账号");
+                        String recSuf = Fds.suffix(r.sid, ts, tz, proto, Fds.RECORD);
+                        String gpsSuf = Fds.suffix(r.sid, ts, tz, proto, Fds.GPS);
+                        org.json.JSONArray items = new org.json.JSONArray();
+                        items.put(new JSONObject().put("timestamp", ts).put("suffix", recSuf));
+                        items.put(new JSONObject().put("timestamp", ts).put("suffix", gpsSuf));
+                        JSONObject resp = cl.genDownload(r.sid, items);
+                        JSONObject map = resp.optJSONObject("result");
+                        if (map == null) throw new Exception("云端没返回文件列表");
+                        if (rec == null) {
+                            rec = tryFds(map.optJSONObject(Fds.serverKey(recSuf, ts)));
+                            if (rec != null) TrkCache.put(ctx, cacheKey, Fds.RECORD, rec);
+                        }
+                        if (gps == null) {
+                            gps = tryFds(map.optJSONObject(Fds.serverKey(gpsSuf, ts)));
+                            if (gps != null) TrkCache.put(ctx, cacheKey, Fds.GPS, gps);
+                        }
+                        if (rec == null && gps == null) throw new Exception("云端这一场没有逐点文件");
+                    }
+                    t = Track.analyze(rec, gps, r.dist, r.timer);
+                    Lg.i("mfit", "cloud track key=" + cacheKey.substring(0, 12)
+                            + " start=" + r.start + " rec=" + (rec == null ? 0 : rec.length)
+                            + " gps=" + (gps == null ? 0 : gps.length)
+                            + " pts=" + (t == null ? 0 : t.track.size())
+                            + " frames=" + (t == null ? 0 : t.spd.length)
+                            + " ver=r" + (t == null ? "?" : t.recVer + "p" + t.recProto)
+                            + "/g" + (t == null ? "?" : t.gpsVer));
+                    // 文件拿到了但解不出点：是新的记录/GPS 格式版本，如实说明，别报“没有文件”
+                    if (t != null && t.spd.length == 0 && (rec != null || gps != null)) {
+                        err = "这一场的逐点文件是新格式（记录 v" + t.recVer + " p" + t.recProto
+                                + " / GPS v" + t.gpsVer + "），解析器还不支持";
+                    }
+                    try {
+                        Cloud kgCl = CloudStore.load(ctx);
+                        if (kgCl != null && kgCl.logged()) {
+                            CloudDb db = new CloudDb(kgCl);
+                            java.util.List<java.util.Map<String, Object>> ws =
+                                    db.weightRows(r.start - 60L * 86400L, r.start + 86400L);
+                            for (java.util.Map<String, Object> w : ws) {
+                                Object wv = w.get("weight"), wt = w.get("time");
+                                if (!(wv instanceof Number) || !(wt instanceof Number)) continue;
+                                double v = ((Number) wv).doubleValue();
+                                long ts2 = ((Number) wt).longValue();
+                                if (v > 0 && ts2 <= r.start + 3600 && ts2 >= kgTs) { kg = v; kgTs = ts2; }
+                            }
+                        }
+                    } catch (Throwable ignored) { }
+                    Lg.i("mfit", "cloud kg=" + kg);
+                } catch (Exception e) {
+                    Lg.i("mfit", "cloud track fail " + e);
+                    err = Say.human(e, "云端这一场的轨迹没取下来");
+                }
+                final Track ft = t;
+                final String ferr = err;
+                final double fkg = kg;
+                final long fkt = kgTs;
+                ui.post(new Runnable() {
+                    public void run() {
+                        if (ft == null || (!ft.selfTest && ft.spd.length == 0)) {
+                            trackStatus.setText("轨迹取不到：" + (ferr == null ? "云端这一场没有逐点文件" : ferr));
+                            return;
+                        }
+                        track = ft;
+                        kgUsed = fkg;
+                        kgInfo = fkg > 0 ? new double[]{fkg, fkt} : null;
+                        if ((r.isRun() || r.isWalk()) && kgUsed > 0) {
+                            double[] pw = Power.series(ft.spd, ft.alt, ft.t, kgUsed, r.isWalk());
+                            double sum = 0;
+                            int n = 0;
+                            pwMax = 0;
+                            for (double p : pw) {
+                                if (p > 0) { sum += p; n++; if (p > pwMax) pwMax = p; }
+                            }
+                            pwAvg = n > 0 ? sum / n : 0;
+                        }
+                        if (kpiView != null && kpiView.getParent() instanceof LinearLayout) {
+                            LinearLayout p = (LinearLayout) kpiView.getParent();
+                            int at = p.indexOfChild(kpiView);
+                            p.removeView(kpiView);
+                            kpiView = kpiGrid();
+                            p.addView(kpiView, at);
+                        }
+                        if (ft.track.isEmpty()) {
+                            trackStatus.setText("这一场没有 GPS 轨迹（室内运动），下面是手表记的曲线");
+                            trackStatus.setVisible(true);
+                        } else {
+                            trackStatus.setVisible(false);
+                        }
+                        buildCharts(ft);
+                        buildMap(ft);
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private byte[] readFds(JSONObject e) throws Exception {
+        if (e == null) return null;
+        String url = e.optString("url", null);
+        String key = e.optString("obj_key", null);
+        if (url == null || url.length() == 0) return null;
+        byte[] body = Fds.fetch(url);
+        if (key == null || key.length() == 0) return body;
+        return Fds.decrypt(body, key);
+    }
+
+    /** 允许缺失：云端没这个文件（室内运动没有 GPS）就当没有，不抛异常 */
+    private byte[] tryFds(JSONObject e) {
+        if (e == null) return null;
+        try {
+            return readFds(e);
+        } catch (Exception ex) {
+            Lg.i("mfit", "file skip " + e.optString("url", "") + " -> " + ex);
+            return null;
+        }
+    }
+
     private void loadTrack() {
         new Thread(new Runnable() {
             public void run() {
@@ -176,18 +285,19 @@ public class DetailActivity extends Activity {
                 Track t = null;
                 String err = null;
                 double[] kinfo = null;
+                boolean rootOk = false;
                 try {
-                    if (sh.start(ctx)) {
-                        byte[] rec = r.recPath != null ? sh.cat(r.recPath) : null;
-                        byte[] gps = r.gpsPath != null ? sh.cat(r.gpsPath) : null;
-                        t = Track.analyze(rec, gps);
-                        kinfo = Weight.cached(ctx, sh).at(r.start);
-                    } else {
-                        err = "本机这次记录要读手机里的轨迹，先到 root 管理器给 FitLink 授权";
+                    rootOk = sh.start(ctx);
+                    if (rootOk) kinfo = Weight.cached(ctx, sh).at(r.start);
+                    // 统一加载：已解密的 trk2 缓存优先（免 root、断网可用），再 root 直读并回填。
+                    // 不能只 root 直读小米源文件——那里可能是加密包裹，解不出时会漏掉已落地的明文缓存。
+                    t = Tracks.load(ctx, rootOk ? sh : null, r);
+                    if (t == null && !rootOk && (r.sid == null || r.sid.length() == 0)) {
+                        err = "本机这次记录要读手机里的轨迹，先到 root 管理器给本 App 授权";
                     }
                 } catch (Exception e) {
-                    android.util.Log.i("mfit", "track fail " + e);
-                    err = "这一场的轨迹文件没读出来";
+                    Lg.i("mfit", "local track fail " + e);
+                    err = Say.human(e, "本机的轨迹文件没读出来");
                 }
                 final Track ft = t;
                 final String ferr = err;
@@ -195,13 +305,20 @@ public class DetailActivity extends Activity {
                 ui.post(new Runnable() {
                     public void run() {
                         if (ft == null || !ft.selfTest) {
+                            // 本地缓存/root 都没解出来：有云端编号时回退云端下载（其内部仍会先查缓存），
+                            // 不要直接显示“读不到”，避免云端已解密的场次在本地分支被卡死。
+                            if (r.sid != null && r.sid.length() > 0) {
+                                Lg.i("mfit", "local track unavailable, fallback cloud start=" + r.start);
+                                loadCloudTrack();
+                                return;
+                            }
                             trackStatus.setText("轨迹没画出来：" + (ferr == null ? "这一场的轨迹文件读不到内容" : ferr));
                             return;
                         }
                         track = ft;
                         kgInfo = fk;
                         kgUsed = fk != null ? fk[0] : 0;
-                        android.util.Log.i("mfit", "detail kg=" + kgUsed
+                        Lg.i("mfit", "detail kg=" + kgUsed
                                 + " info=" + (fk == null ? "null" : (fk[0] + "@" + (long) fk[1])
                                 + " run=" + r.start));
                         if ((r.isRun() || r.isWalk()) && kgUsed > 0) {
@@ -221,7 +338,12 @@ public class DetailActivity extends Activity {
                             kpiView = kpiGrid();
                             p.addView(kpiView, at);
                         }
-                        trackStatus.setVisibility(View.GONE);
+                        if (ft.track.isEmpty()) {
+                            trackStatus.setText("这一场没有 GPS 轨迹（室内运动），下面是手表记的曲线");
+                            trackStatus.setVisible(true);
+                        } else {
+                            trackStatus.setVisible(false);
+                        }
                         buildCharts(ft);
                         buildMap(ft);
                     }
@@ -233,11 +355,17 @@ public class DetailActivity extends Activity {
     private void buildCharts(Track t) {
         charts.clear();
         chartsHost.removeAllViews();
-        addChart("心率", "bpm", t.hr, 0xFFEB2F96, false, t.mtArr);
+
+        // 区间覆盖只读取已保存/已缓存的设置，不在图表线程触发历史重算
+        int[] hrEdges = HrZones.manual(this);
+        if (hrEdges == null) hrEdges = HrZones.cachedAuto(this);
+        ChartView.Zones hrZone = ZoneStats.hr(t.hr, t.mtArr, hrEdges);
+        addChart("心率", "bpm", t.hr, 0xFFEB2F96, false, t.mtArr, hrZone);
         if (r.isRide()) {
             addChart("速度", "km/h", t.spd, 0xFF2F7CF6, false, t.mtArr);
         } else {
-            addChart("配速", "/km", t.pace, 0xFF2F7CF6, true, t.mtArr);
+            ChartView.Zones paceZone = ZoneStats.pace(t.pace, t.mtArr, HrZones.pace(this));
+            addChart("配速", "/km", t.pace, 0xFF2F7CF6, true, t.mtArr, paceZone);
             addChart("步频", "步/分", t.cad, 0xFF00A870, false, t.mtArr);
         }
         addChart("海拔", "m", t.alt, 0xFF8A53D6, false, t.mtArr);
@@ -256,36 +384,30 @@ public class DetailActivity extends Activity {
 
     private void addChart(String name, String unit, double[] vals, int color, boolean paceMode,
                           double[] mt) {
+        addChart(name, unit, vals, color, paceMode, mt, null);
+    }
+
+    private void addChart(String name, String unit, double[] vals, int color, boolean paceMode,
+                          double[] mt, ChartView.Zones zones) {
         if (vals == null || vals.length == 0) return;
         boolean any = false;
         for (double v : vals) if (v > 0) { any = true; break; }
         if (!any) return;
 
-        LinearLayout wrap = new LinearLayout(ctx);
-        wrap.setOrientation(LinearLayout.VERTICAL);
-        wrap.setBackground(Ui.glass(ctx, Ui.GLASS_HI, 16));
-        wrap.setPadding(dp(8), dp(8), dp(8), dp(6));
-        LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        wlp.bottomMargin = dp(8);
-        wrap.setLayoutParams(wlp);
-
-        LinearLayout trow = new LinearLayout(ctx);
-        trow.setOrientation(LinearLayout.HORIZONTAL);
-        trow.addView(Ui.tv(ctx, name, 12.5f, Ui.MID, true),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        trow.addView(Ui.tv(ctx, unit, 10.5f, Ui.SUB, false));
-        wrap.addView(trow);
-
         final ChartView cv = new ChartView(ctx, vals, mt, unit, color);
         cv.setPaceMode(paceMode);
+        if (zones != null) cv.setZones(zones);
         cv.setOnCursor(new ChartView.OnCursor() {
             public void onCursor(int idx) {
                 for (ChartView c : charts) c.setCursor(idx);
             }
         });
-        wrap.addView(cv, new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        View wrap = DetailCompose.chartCardView(this, name, unit, cv);
+        LinearLayout.LayoutParams wlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        wlp.bottomMargin = dp(8);
+        wrap.setLayoutParams(wlp);
         charts.add(cv);
         chartsHost.addView(wrap);
     }
@@ -293,139 +415,121 @@ public class DetailActivity extends Activity {
     private void buildMap(Track t) {
         mapHost.removeAllViews();
         if (t.track.size() < 2) {
-            mapHost.addView(Ui.tv(ctx, "（这一场的 GPS 点无效）", 12, Ui.SUB, false));
+            mapHost.addView(DetailCompose.hintView(this, "（这一场的 GPS 点无效）"));
             return;
         }
         final MapView mv = new MapView(ctx);
         mv.setTrack(t.track, r.isRide());
 
-        android.widget.FrameLayout box = new android.widget.FrameLayout(ctx);
-        box.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(280)));
-        box.addView(mv, new android.widget.FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        LinearLayout btns = new LinearLayout(ctx);
-        btns.setOrientation(LinearLayout.VERTICAL);
-        android.widget.FrameLayout.LayoutParams blp = new android.widget.FrameLayout.LayoutParams(
-                dp(38), ViewGroup.LayoutParams.WRAP_CONTENT);
-        blp.gravity = Gravity.RIGHT | Gravity.TOP;
-        blp.setMargins(0, dp(8), dp(8), 0);
-        btns.setLayoutParams(blp);
-        String[] labels = {"+", "–", "⦿"};
-        for (int i = 0; i < 3; i++) {
-            TextView b = Ui.tv(ctx, labels[i], 17, Ui.TXT, true);
-            b.setGravity(Gravity.CENTER);
-            b.setBackground(Ui.round(ctx, 0xF2FFFFFF, 0, 9));
-            b.setPadding(0, dp(6), 0, dp(6));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    dp(38), dp(38));
-            lp.bottomMargin = dp(6);
-            b.setLayoutParams(lp);
-            final int idx = i;
-            b.setOnClickListener(new View.OnClickListener() {
-                public void onClick(View v) {
-                    if (idx == 0) mv.zoomBy(1);
-                    else if (idx == 1) mv.zoomBy(-1);
-                    else mv.reset();
-                }
-            });
-            btns.addView(b);
-        }
-        box.addView(btns);
-        mapHost.addView(box);
-        mapLegend.setText(r.isRide() ? "轨迹颜色：紫→红 = 慢→快（km/h）" : "轨迹颜色：紫→红 = 慢→快（配速）");
+        mapHost.addView(DetailCompose.mapCardView(this, mv, new MapControlActions() {
+            @Override public void zoomIn() { mv.zoomBy(1); }
+            @Override public void zoomOut() { mv.zoomBy(-1); }
+            @Override public void reset() { mv.reset(); }
+        }));
     }
 
     // ---------- 佳明 ----------
-    private void askLogin(final TextView btn) {
-        LinearLayout body = new LinearLayout(ctx);
-        body.setOrientation(LinearLayout.VERTICAL);
-        body.addView(Ui.dlgTitle(ctx, "登录佳明中国"));
-        body.addView(Ui.dlgBody(ctx, "填佳明中国的账号密码，登录后即可直接上传这一场。"));
+    private void askLogin() {
+        final GarminLoginState loginState = new GarminLoginState();
+        final android.app.Dialog dialog = new android.app.Dialog(this);
+        final GarminLoginActions actions = new GarminLoginActions() {
+            @Override public void cancel() { dialog.dismiss(); }
 
-        final android.widget.EditText eu = Ui.field(ctx, "佳明账号（邮箱）");
-        final android.widget.EditText ep = Ui.field(ctx, "密码");
-        ep.setInputType(android.text.InputType.TYPE_CLASS_TEXT
-                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        flp.topMargin = dp(13);
-        body.addView(eu, flp);
-        LinearLayout.LayoutParams flp2 = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        flp2.topMargin = dp(9);
-        body.addView(ep, flp2);
-
-        final android.app.Dialog[] holder = new android.app.Dialog[1];
-        body.addView(Ui.btnRow(ctx, "取消", "登录",
-                new Runnable() { public void run() { holder[0].dismiss(); } },
-                new Runnable() {
+            @Override public void login() {
+                final String u = loginState.getUsername().trim();
+                final String p = loginState.getPassword();
+                if (u.length() == 0 || p.length() == 0) {
+                    loginState.setError("账号和密码都要填写");
+                    return;
+                }
+                loginState.setBusy(true);
+                new Thread(new Runnable() {
                     public void run() {
-                        final String u = eu.getText().toString().trim();
-                        final String p = ep.getText().toString();
-                        if (u.length() == 0 || p.length() == 0) { toast("账号密码都要填"); return; }
-                        holder[0].dismiss();
-                        btn.setEnabled(false);
-                        btn.setText("登录中…");
-                        new Thread(new Runnable() {
-                            public void run() {
-                                try {
-                                    String tok = Garm.login(u, p);
-                                    Garm.saveToken(ctx, tok);
-                                    ui.post(new Runnable() {
-                                        public void run() {
-                                            btn.setEnabled(true);
-                                            btn.setText("上传 Garmin");
-                                            toast("已登录佳明，开始上传");
-                                            doUpload(btn);
-                                        }
-                                    });
-                                } catch (final Exception e) {
-                                    ui.post(new Runnable() {
-                                        public void run() {
-                                            btn.setEnabled(true);
-                                            btn.setText("登录佳明");
-                                            toast("登录失败：" + e.getMessage());
-                                        }
-                                    });
+                        try {
+                            String tok = Garm.login(u, p);
+                            Garm.saveToken(ctx, tok);
+                            ui.post(new Runnable() {
+                                public void run() {
+                                    dialog.dismiss();
+                                    barState.setGarminEnabled(true);
+                                    barState.setGarminText("上传 Garmin");
+                                    toast("已登录佳明，开始上传");
+                                    doUpload();
                                 }
-                            }
-                        }).start();
+                            });
+                        } catch (final Exception e) {
+                            ui.post(new Runnable() {
+                                public void run() {
+                                    loginState.setBusy(false);
+                                    loginState.setError(Say.human(e, "佳明账号密码不对或网络不通"));
+                                    barState.setGarminEnabled(true);
+                                    barState.setGarminText("登录佳明");
+                                }
+                            });
+                        }
                     }
-                }));
-        holder[0] = Ui.panel(ctx, body);
-        holder[0].show();
+                }).start();
+            }
+        };
+
+        ComposeView content = DetailCompose.garminLoginView(this, loginState, actions);
+        androidx.lifecycle.ViewTreeLifecycleOwner.set(content, this);
+        androidx.lifecycle.ViewTreeViewModelStoreOwner.set(content, this);
+        androidx.savedstate.ViewTreeSavedStateRegistryOwner.set(content, this);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        dialog.setContentView(content);
+        dialog.setCancelable(true);
+        dialog.setCanceledOnTouchOutside(true);
+        android.view.Window w = dialog.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(
+                    android.graphics.Color.TRANSPARENT));
+            w.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
+        }
+        dialog.show();
     }
 
-    private void doUpload(final TextView btn) {
-        android.util.Log.i("mfit", "upload start, token=" + (Garm.token(ctx).length()) + " api=" + Garm.api);
-        btn.setEnabled(false);
-        btn.setText("上传中…");
+    private void doUpload() {
+        if (trackEmpty()) {
+            confirmSummaryOnly("上传", new Runnable() {
+                public void run() { uploadRun(); }
+            });
+            return;
+        }
+        uploadRun();
+    }
+
+    private void uploadRun() {
+        Lg.i("mfit", "upload start, token=" + (Garm.token(ctx).length()) + " api=" + Garm.api);
+        barState.setGarminEnabled(false);
+        barState.setGarminText("上传中…");
         new Thread(new Runnable() {
             public void run() {
                 try {
-                    byte[] fit = Fit.build(r, track, kgUsed);
+                    int[] hrz = HrZones.bounds(ctx);
+                    int[] paceZ = HrZones.pace(ctx);
+                    byte[] fit = Fit.build(r, track, kgUsed, hrz, paceZ,
+                            HrZones.fitMaxHr(ctx, hrz), HrZones.effectiveRhr(ctx));
                     final Garm.Result res = Garm.upload(ctx, fit, Garm.uploadName(r));
-                    android.util.Log.i("mfit", "upload done code=" + res.code + " ok=" + res.ok
+                    Lg.i("mfit", "upload done code=" + res.code + " ok=" + res.ok
                             + " dup=" + res.duplicate + " body=" + res.msg);
                     ui.post(new Runnable() {
                         public void run() {
-                            btn.setEnabled(true);
-                            btn.setText("上传 Garmin");
-                            if (!res.ok) toast("上传失败 HTTP " + res.code
-                                    + (res.msg != null && res.msg.length() > 0
-                                    ? "：" + res.msg.substring(0, Math.min(90, res.msg.length())) : ""));
+                            barState.setGarminEnabled(true);
+                            barState.setGarminText("上传 Garmin");
+                            if (!res.ok) toast("上传失败" + (res.code == 401
+                                    ? "：佳明登录失效，重新登录一次"
+                                    : "：佳明那边没接住，等会儿再试"));
                             else if (res.duplicate) toast("这场之前就传过，佳明里已有同一条记录");
-                            else toast("已送进 Garmin Connect（HTTP " + res.code + "），刷新 App 可见");
+                            else toast("已送到 Garmin，刷新 App 就能看到");
                         }
                     });
                 } catch (final Exception e) {
                     ui.post(new Runnable() {
                         public void run() {
-                            btn.setEnabled(true);
-                            btn.setText("上传 Garmin");
-                            toast("上传失败：" + e.getMessage());
+                            barState.setGarminEnabled(true);
+                            barState.setGarminText("上传 Garmin");
+                            toast("上传失败：" + Say.human(e, "佳明那边没接住，等会儿再试"));
                         }
                     });
                 }
@@ -434,31 +538,63 @@ public class DetailActivity extends Activity {
     }
 
     // ---------- 导出 ----------
+    private boolean trackEmpty() {
+        return track == null || track.harness == null || track.harness.isEmpty();
+    }
+
+    /** 逐点缺失（未加载/新格式/室内无文件）时，明确告知只能出汇总，由用户决定是否继续 */
+    private void confirmSummaryOnly(final String action, final Runnable go) {
+        new android.app.AlertDialog.Builder(this)
+                .setTitle("这场没有逐点曲线")
+                .setMessage("逐点数据还没加载，或属于暂不支持的新格式。此时" + action
+                        + "的 FIT 只包含距离、时长、心率、步频等汇总，没有轨迹和每公里计圈。仍要继续吗？")
+                .setPositiveButton("仍要" + action, new android.content.DialogInterface.OnClickListener() {
+                    public void onClick(android.content.DialogInterface d, int w) {
+                        go.run();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
     private void export() {
-        android.util.Log.i("mfit", "export click, track=" + (track != null));
-        expBtn.setAlpha(0.5f);
-        expBtn.setText("正在生成…");
+        if (trackEmpty()) {
+            confirmSummaryOnly("导出", new Runnable() {
+                public void run() { exportRun(); }
+            });
+            return;
+        }
+        exportRun();
+    }
+
+    private void exportRun() {
+        Lg.i("mfit", "export click, track=" + (track != null));
+        barState.setExportEnabled(false);
+        barState.setExportText("正在生成…");
         new Thread(new Runnable() {
             public void run() {
                 try {
-                    byte[] fit = Fit.build(r, track, kgUsed);
+                    int[] hrz = HrZones.bounds(ctx);
+                    int[] paceZ = HrZones.pace(ctx);
+                    byte[] fit = Fit.build(r, track, kgUsed, hrz, paceZ,
+                            HrZones.fitMaxHr(ctx, hrz), HrZones.effectiveRhr(ctx));
                     String name = Fit.fileName(r);
                     String where = FitStore.save(ctx, fit, name);
                     final String msg = where;
                     ui.post(new Runnable() {
                         public void run() {
-                            expBtn.setAlpha(1f);
-                            expBtn.setText("导出这一场");
+                            barState.setExportEnabled(true);
+                            barState.setExportText("导出这一场");
                             toast("已保存：" + msg);
                         }
                     });
                 } catch (final Exception e) {
-                    android.util.Log.e("mfit", "export fail", e);
+                    Lg.e("mfit", "export fail", e);
                     ui.post(new Runnable() {
                         public void run() {
-                            expBtn.setAlpha(1f);
-                            expBtn.setText("导出这一场");
-                            toast("导出失败：" + e.getMessage());
+                            barState.setExportEnabled(true);
+                            barState.setExportText("导出这一场");
+                            toast("导出失败：" + Say.human(e, "文件没写出来，检查存储空间"));
                         }
                     });
                 }
@@ -489,120 +625,88 @@ public class DetailActivity extends Activity {
 
     // ---------- 汇总卡片 ----------
     private View sectionTitle(String name, String unit) {
-        LinearLayout row = new LinearLayout(ctx);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setPadding(0, dp(16), 0, dp(6));
-        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        row.addView(Ui.dot(ctx));
-        row.addView(Ui.tv(ctx, name, 13, Ui.TXT, true),
-                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        if (unit.length() > 0) row.addView(Ui.tv(ctx, unit, 11, Ui.SUB, false));
-        return row;
+        return DetailCompose.sectionView(this, name, unit);
     }
 
     private View note() {
-        TextView v = Ui.tv(ctx, "除功率外，汇总数值来自小米运动健康的官方字段，未做任何推算；"
-                + "功率由体重（见上方「功率体重」）+ 速度 + 坡度估算。"
-                + (r.hasTrack() ? "曲线与地图由逐点轨迹直接解码。" : "这场没有逐点轨迹文件，因此没有曲线和地图。"),
-                11.5f, 0xFFA8AFBB, false);
-        v.setPadding(0, dp(16), 0, 0);
-        return v;
+        boolean local = r.recPath != null && r.recPath.length() > 0;
+        return DetailCompose.noteView(this, "除功率外，汇总数值来自小米运动健康的官方字段，未做任何推算；"
+                + (local ? "曲线与地图由本机逐点文件直接解码。" : "曲线与地图由云端逐点文件直接解码。"));
     }
 
     private View kpiGrid() {
         List<String[]> kv = new ArrayList<String[]>();
-        kv.add(new String[]{"距离", String.format("%.2f", r.dist / 1000.0), "km"});
-        kv.add(new String[]{"计时", MainActivity.durText(r.timer), ""});
+        kv.add(new String[]{"距离", String.format("%.2f", r.dist / 1000.0), "km", "0"});
+        kv.add(new String[]{"计时", MainActivity.durText(r.timer), "", "0"});
         if (r.isRide()) {
-            kv.add(new String[]{"平均速度", r.timer > 0 ? String.format("%.1f", MainActivity.kmh(r)) : "—", "km/h"});
+            kv.add(new String[]{"平均速度", r.timer > 0 ? String.format("%.1f", MainActivity.kmh(r)) : "—", "km/h", "0"});
+            kv.add(new String[]{"最高速度", String.format("%.1f", r.rep.optDouble("max_speed", 0)), "km/h", "1"});
+            kv.add(new String[]{"平均心率", r.avgHr > 0 ? String.valueOf((int) r.avgHr) : "—", "bpm", "1"});
+            kv.add(new String[]{"最大心率", r.maxHr > 0 ? String.valueOf((int) r.maxHr) : "—", "bpm", "1"});
+            kv.add(new String[]{"累计上升", String.format("%.1f", r.ascent), "m", "2"});
+            kv.add(new String[]{"累计下降", String.format("%.1f", r.descent), "m", "2"});
+            kv.add(new String[]{"最高海拔", String.format("%.0f", r.maxAlt), "m", "2"});
         } else {
-            kv.add(new String[]{"平均配速", r.dist > 1000 ? MainActivity.paceText(r.timer / (r.dist / 1000.0)) : "—", ""});
+            kv.add(new String[]{"平均配速", r.dist > 1000 ? MainActivity.paceText(r.timer / (r.dist / 1000.0)) : "—", "", "0"});
+            // 一行三列，竖着看每列同类：心率 / 步频 / 爬升
+            kv.add(new String[]{"平均心率", r.avgHr > 0 ? String.valueOf((int) r.avgHr) : "—", "bpm", "1"});
+            kv.add(new String[]{"平均步频", r.avgCad > 0 ? String.valueOf((int) r.avgCad) : "—", "步/分", "1"});
+            kv.add(new String[]{"累计上升", String.format("%.1f", r.ascent), "m", "1"});
+            kv.add(new String[]{"最大心率", r.maxHr > 0 ? String.valueOf((int) r.maxHr) : "—", "bpm", "1"});
+            kv.add(new String[]{"最大步频", r.maxCad > 0 ? String.valueOf((int) r.maxCad) : "—", "步/分", "1"});
+            kv.add(new String[]{"累计下降", String.format("%.1f", r.descent), "m", "1"});
         }
-        kv.add(new String[]{"平均心率", r.avgHr > 0 ? String.valueOf((int) r.avgHr) : "—", "bpm"});
-        kv.add(new String[]{"最大心率", r.maxHr > 0 ? String.valueOf((int) r.maxHr) : "—", "bpm"});
-        if (r.isRide()) {
-            kv.add(new String[]{"最高速度", String.format("%.1f", r.rep.optDouble("max_speed", 0)), "km/h"});
-        } else {
-            kv.add(new String[]{"平均步频", r.avgCad > 0 ? String.valueOf((int) r.avgCad) : "—", "步/分"});
-            kv.add(new String[]{"最大步频", r.maxCad > 0 ? String.valueOf((int) r.maxCad) : "—", "步/分"});
-        }
-        kv.add(new String[]{"累计上升", String.format("%.1f", r.ascent), "m"});
-        kv.add(new String[]{"累计下降", String.format("%.1f", r.descent), "m"});
-        if (kgUsed > 0 && (r.isRun() || r.isWalk()))
-            kv.add(new String[]{"功率体重", Weight.kg(kgInfo), ""});
         if (pwAvg > 0) {
-            kv.add(new String[]{"平均功率", String.valueOf((int) Math.round(pwAvg)), "W"});
-            kv.add(new String[]{"最大功率", String.valueOf((int) Math.round(pwMax)), "W"});
+            kv.add(new String[]{"平均功率", String.valueOf((int) Math.round(pwAvg)), "W", "3"});
+            kv.add(new String[]{"最大功率", String.valueOf((int) Math.round(pwMax)), "W", "3"});
+            // 功率体重比 = 平均功率 / 体重（W/kg），不是体重本身
+            if (kgUsed > 0 && (r.isRun() || r.isWalk()))
+                kv.add(new String[]{"功率体重", String.format(java.util.Locale.US, "%.1f", pwAvg / kgUsed), "W/kg", "3"});
+            else if (r.isRide())
+                kv.add(new String[]{"平均踏频", r.avgCad > 0 ? String.valueOf((int) r.avgCad) : "—", "rpm", "3"});
+            else
+                kv.add(new String[]{"平均海拔", String.format("%.0f", r.avgAlt), "m", "3"});
         }
-        kv.add(new String[]{"步数", String.valueOf(r.steps), ""});
-        kv.add(new String[]{"活动卡路里", String.valueOf(r.cal), "kcal"});
-        kv.add(new String[]{"总卡路里", String.valueOf((int) r.rep.optDouble("total_cal", 0)), "kcal"});
+        kv.add(new String[]{"步数", String.valueOf(r.steps), "", "4"});
+        kv.add(new String[]{"活动卡路里", String.valueOf(r.cal), "kcal", "4"});
+        kv.add(new String[]{"总卡路里", String.valueOf((int) r.rep.optDouble("total_cal", 0)), "kcal", "4"});
         return gridOf(kv);
     }
 
     private View dynamicGrid() {
-        List<String[]> kv = new ArrayList<String[]>();
-        if (r.stride > 0) kv.add(new String[]{"平均步幅", String.format("%.0f", r.stride), "cm"});
-        if (r.ct > 0) kv.add(new String[]{"平均触地", String.format("%.0f", r.ct), "ms"});
+        // 三列整行排布：第一行均值，第二行极值，保证每行都是 3 格、右侧不留空格
+        List<String[]> da = new ArrayList<String[]>();   // 第一行：均值
+        List<String[]> db = new ArrayList<String[]>();   // 第二行：极值 / 比例
+        if (r.stride > 0) da.add(new String[]{"平均步幅", String.format("%.0f", r.stride), "cm"});
+        if (r.ct > 0) da.add(new String[]{"平均触地", String.format("%.0f", r.ct), "ms"});
+        if (r.vamp > 0) da.add(new String[]{"垂直振幅", String.format("%.1f", r.vamp), "cm"});
         double minCt = r.rep.optDouble("min_touchdown_duration", 0);
-        if (minCt > 0) kv.add(new String[]{"最小触地", String.format("%.0f", minCt), "ms"});
         double maxCt = r.rep.optDouble("max_contact_time", 0);
-        if (maxCt > 0) kv.add(new String[]{"最大触地", String.format("%.0f", maxCt), "ms"});
-        if (r.vamp > 0) kv.add(new String[]{"垂直振幅", String.format("%.1f", r.vamp), "cm"});
+        if (minCt > 0 && maxCt > 0)
+            db.add(new String[]{"触地浮动", String.format("%.0f", maxCt - minCt), "ms"});
         double maxVa = r.rep.optDouble("max_vertical_amplitude", 0);
-        if (maxVa > 0) kv.add(new String[]{"最大振幅", String.format("%.1f", maxVa), "cm"});
+        if (r.vsr > 0) db.add(new String[]{"垂直步幅比", String.format("%.1f", r.vsr), "%"});
+        if (maxVa > 0) db.add(new String[]{"最大振幅", String.format("%.1f", maxVa), "cm"});
         double minVa = r.rep.optDouble("min_vertical_amplitude", 0);
-        if (minVa > 0) kv.add(new String[]{"最小振幅", String.format("%.1f", minVa), "cm"});
-        if (r.vsr > 0) kv.add(new String[]{"垂直步幅比", String.format("%.1f", r.vsr), "%"});
+        if (minVa > 0) db.add(new String[]{"最小振幅", String.format("%.1f", minVa), "cm"});
         double maxVsr = r.rep.optDouble("max_vertical_stride_ratio", 0);
-        if (maxVsr > 0) kv.add(new String[]{"最大步幅比", String.format("%.1f", maxVsr), "%"});
+        if (maxVsr > 0) db.add(new String[]{"最大步幅比", String.format("%.1f", maxVsr), "%"});
+
+        List<String[]> kv = new ArrayList<String[]>();
+        for (String[] v : da) kv.add(new String[]{v[0], v[1], v[2], "0"});
+        // 第二行只取前 3 格，保证正好填满一行、最右不留空格
+        for (int i = 0; i < db.size() && i < 3; i++) {
+            String[] v = db.get(i);
+            kv.add(new String[]{v[0], v[1], v[2], "1"});
+        }
         return gridOf(kv);
     }
 
     private View gridOf(List<String[]> kv) {
-        LinearLayout grid = new LinearLayout(ctx);
-        grid.setOrientation(LinearLayout.VERTICAL);
-        for (int i = 0; i < kv.size(); i += 3) {
-            LinearLayout row = new LinearLayout(ctx);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            for (int j = i; j < Math.min(i + 3, kv.size()); j++) {
-                row.addView(kpiCell(kv.get(j)),
-                        new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
-            }
-            for (int j = kv.size(); j < i + 3; j++) {
-                row.addView(new View(ctx), new LinearLayout.LayoutParams(0,
-                        ViewGroup.LayoutParams.MATCH_PARENT, 1));
-            }
-            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            rlp.bottomMargin = dp(8);
-            row.setLayoutParams(rlp);
-            grid.addView(row);
+        List<DetailMetric> metrics = new ArrayList<DetailMetric>();
+        for (String[] v : kv) {
+            metrics.add(new DetailMetric(v[0], v[1], v[2], Integer.parseInt(v[3])));
         }
-        return grid;
-    }
-
-    private View kpiCell(String[] v) {
-        LinearLayout l = new LinearLayout(ctx);
-        l.setOrientation(LinearLayout.VERTICAL);
-        l.setBackground(Ui.glass(ctx, Ui.GLASS_HI, 12));
-        l.setElevation(0);
-        l.setPadding(dp(9), dp(9), dp(9), dp(9));
-        l.addView(Ui.tv(ctx, v[0], 11, Ui.SUB, false));
-        LinearLayout num = new LinearLayout(ctx);
-        num.setOrientation(LinearLayout.HORIZONTAL);
-        num.setGravity(android.view.Gravity.BOTTOM);
-        num.addView(Ui.tv(ctx, v[1], 16, Ui.TXT, true));
-        if (v[2].length() > 0) {
-            TextView u = Ui.tv(ctx, " " + v[2], 10.5f, Ui.SUB, false);
-            u.setPadding(0, 0, 0, dp(2));
-            num.addView(u);
-        }
-        l.addView(num);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.rightMargin = dp(8);
-        l.setLayoutParams(lp);
-        return l;
+        return DetailCompose.metricGrid(this, metrics);
     }
 }

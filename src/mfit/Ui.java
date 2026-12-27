@@ -45,6 +45,30 @@ public class Ui {
         return d;
     }
 
+    /** 按压时轻微回缩，松手用低回弹曲线恢复，接近系统控件的跟手反馈 */
+    public static void pressFeedback(final View v) {
+        v.setOnTouchListener(new View.OnTouchListener() {
+            public boolean onTouch(View view, MotionEvent event) {
+                switch (event.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        view.animate().cancel();
+                        view.animate().scaleX(0.97f).scaleY(0.97f)
+                                .setDuration(90).start();
+                        break;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        view.animate().cancel();
+                        view.animate().scaleX(1f).scaleY(1f)
+                                .setDuration(260)
+                                .setInterpolator(new android.view.animation.OvershootInterpolator(0.55f))
+                                .start();
+                        break;
+                }
+                return false;
+            }
+        });
+    }
+
     /** 液态玻璃卡片：iOS 26 那种有厚度、边缘反光的玻璃片 */
     public static android.graphics.drawable.Drawable glass(Context c, int border, float radius) {
         return Glass.card(dp(c, radius), border == ORANGE_BORDER);
@@ -60,37 +84,35 @@ public class Ui {
         return Glass.circle(on);
     }
 
-    /** 页面底纹：冷调渐变 + 两团柔光，让上面的半透明玻璃有东西可透 */
+    /** 页面底纹：冷蓝/紫/暖橙环境光，让半透明玻璃能明显透出颜色和层次。 */
     public static android.graphics.drawable.Drawable backdrop(Context c) {
         GradientDrawable base = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                new int[]{0xFFEDF2FB, 0xFFDDE7F7, 0xFFF2E8DF});
+                new int[]{0xFFE3ECFC, 0xFFD4E0F6, 0xFFF0DCCF});
 
-        GradientDrawable halo = new GradientDrawable();
-        halo.setShape(GradientDrawable.RADIAL_GRADIENT);
-        halo.setGradientType(GradientDrawable.RADIAL_GRADIENT);
-        halo.setColors(new int[]{0x3DFFFFFF, 0x0DFFFFFF, 0x00FFFFFF});
-        halo.setGradientRadius(dp(c, 520));
-
-        GradientDrawable warm = new GradientDrawable();
-        warm.setShape(GradientDrawable.RADIAL_GRADIENT);
-        warm.setGradientType(GradientDrawable.RADIAL_GRADIENT);
-        warm.setColors(new int[]{0x26FFD2AE, 0x00FFD2AE});
-        warm.setGradientRadius(dp(c, 700));
-
-        // 贴着底栏的一团暖光：底栏是玻璃，后面得有东西可透，否则糊完就是一块白板
-        GradientDrawable foot = new GradientDrawable();
-        foot.setShape(GradientDrawable.RADIAL_GRADIENT);
-        foot.setGradientType(GradientDrawable.RADIAL_GRADIENT);
-        foot.setColors(new int[]{0x5CFFD3AC, 0x1FFFC79A, 0x00FFC79A});
-        foot.setGradientRadius(dp(c, 300));
+        GradientDrawable cool = radial(c, 560, new int[]{0x668FBDFF, 0x248FBDFF, 0x008FBDFF});
+        GradientDrawable violet = radial(c, 620, new int[]{0x4FD2C2FF, 0x1AD2C2FF, 0x00D2C2FF});
+        GradientDrawable warm = radial(c, 720, new int[]{0x5CFFB57E, 0x24FFB57E, 0x00FFB57E});
+        GradientDrawable foot = radial(c, 330, new int[]{0x80FFC08A, 0x33FFC08A, 0x00FFC08A});
+        GradientDrawable halo = radial(c, 520, new int[]{0x4DFFFFFF, 0x14FFFFFF, 0x00FFFFFF});
 
         android.graphics.drawable.LayerDrawable ld =
                 new android.graphics.drawable.LayerDrawable(
-                        new android.graphics.drawable.Drawable[]{base, warm, foot, halo});
-        ld.setLayerInset(1, 0, dp(c, 900), 0, -dp(c, 260));
-        ld.setLayerInset(2, 0, dp(c, 640), 0, -dp(c, 300));
-        ld.setLayerInset(3, 0, -dp(c, 180), 0, dp(c, 700));
+                        new android.graphics.drawable.Drawable[]{base, cool, violet, warm, foot, halo});
+        ld.setLayerInset(1, -dp(c, 210), -dp(c, 190), 0, 0);
+        ld.setLayerInset(2, 0, dp(c, 120), -dp(c, 260), 0);
+        ld.setLayerInset(3, -dp(c, 180), dp(c, 820), -dp(c, 160), -dp(c, 260));
+        ld.setLayerInset(4, 0, dp(c, 650), 0, -dp(c, 310));
+        ld.setLayerInset(5, 0, -dp(c, 180), 0, dp(c, 700));
         return ld;
+    }
+
+    private static GradientDrawable radial(Context c, float radiusDp, int[] colors) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.RADIAL_GRADIENT);
+        d.setGradientType(GradientDrawable.RADIAL_GRADIENT);
+        d.setColors(colors);
+        d.setGradientRadius(dp(c, radiusDp));
+        return d;
     }
 
     public static TextView tv(Context c, String s, float sp, int color, boolean bold) {
@@ -103,6 +125,36 @@ public class Ui {
         return t;
     }
 
+    /**
+     * 数值和单位放在同一个 TextView 里，并用自动缩字保证单位不会被挤成竖排。
+     * 调用方给的是设计稿 SP，内部统一乘全局字号系数。
+     */
+    public static TextView numberUnit(Context c, String value, String unit,
+                                     float maxSp, float minSp, boolean heavy) {
+        String label = value + ((unit == null || unit.length() == 0) ? "" : " " + unit);
+        TextView t = tv(c, label, maxSp, TXT, true);
+        if (heavy) t.setTypeface(Font.heavy(c));
+
+        if (unit != null && unit.length() > 0) {
+            android.text.SpannableString sp = new android.text.SpannableString(label);
+            int start = value.length() + 1;
+            int end = label.length();
+            sp.setSpan(new android.text.style.RelativeSizeSpan(0.42f), start, end,
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sp.setSpan(new android.text.style.ForegroundColorSpan(SUB), start, end,
+                    android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            sp.setSpan(new android.text.style.StyleSpan(android.graphics.Typeface.NORMAL),
+                    start, end, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            t.setText(sp);
+        }
+
+        t.setSingleLine(true);
+        t.setMaxLines(1);
+        t.setAutoSizeTextTypeUniformWithConfiguration(
+                Math.round(minSp * FS), Math.round(maxSp * FS), 1, TypedValue.COMPLEX_UNIT_SP);
+        return t;
+    }
+
     public static TextView pill(Context c, String s, boolean on) {
         TextView t = tv(c, s, 13, on ? ORANGE : MID, on);
         t.setBackground(on ? round(c, ORANGE_BG, ORANGE_BORDER, 999) : round(c, 0xF8FFFFFF, 0xFFE3E8F0, 999));
@@ -112,15 +164,24 @@ public class Ui {
 
     public static TextView btn(Context c, String s, boolean primary) {
         TextView t = tv(c, s, 13.5f, primary ? Color.WHITE : TXT, primary);
+        android.graphics.drawable.Drawable d;
+        int rippleColor;
         if (primary) {
-            GradientDrawable d = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+            GradientDrawable primaryBg = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
                     new int[]{0xFFFF9A55, PRIMARY, PRIMARY_DARK});
-            d.setCornerRadius(dp(c, 12));
-            d.setStroke(dp(c, 1), 0x40FFFFFF);
-            t.setBackground(d);
+            primaryBg.setCornerRadius(dp(c, 13));
+            primaryBg.setStroke(dp(c, 1), 0x40FFFFFF);
+            d = primaryBg;
+            rippleColor = 0x33FFFFFF;
         } else {
-            t.setBackground(round(c, 0xFCFFFFFF, 0xFFDCE2EB, 11));
+            d = Glass.card(dp(c, 13), false);
+            rippleColor = 0x1F1D2129;
         }
+        android.content.res.ColorStateList rippleStates =
+                new android.content.res.ColorStateList(
+                        new int[][]{new int[]{}}, new int[]{rippleColor});
+        t.setBackground(new android.graphics.drawable.RippleDrawable(rippleStates, d, null));
+        pressFeedback(t);
         // 统一尺寸：同高、同最小宽、同字号，避免各处按钮大小不一
         t.setPadding(dp(c, 18), 0, dp(c, 18), 0);
         t.setGravity(android.view.Gravity.CENTER);
@@ -167,45 +228,66 @@ public class Ui {
         host.setPadding(dp(c, 30), 0, dp(c, 30), 0);
         host.setBackgroundColor(0x59000000);          // 自己铺一层遮罩，状态栏也一起压暗，不会突然变黑
 
-        LinearLayout card = new LinearLayout(c);
+        final LinearLayout card = new LinearLayout(c);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(glass(c, 0, 24));
+        card.setBackground(Glass.dialog(dp(c, 24)));
         card.setElevation(0);
         card.setPadding(dp(c, 20), dp(c, 18), dp(c, 20), dp(c, 16));
-        card.addView(body);
 
+        android.widget.ScrollView scroll = new android.widget.ScrollView(c) {
+            @Override
+            protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                int maxH = (int) (getResources().getDisplayMetrics().heightPixels * 0.82f);
+                super.onMeasure(widthMeasureSpec,
+                        android.view.View.MeasureSpec.makeMeasureSpec(maxH,
+                                android.view.View.MeasureSpec.AT_MOST));
+            }
+        };
+        scroll.setFillViewport(false);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.addView(body);
+        card.addView(scroll);
+
+        int cardWidth = Math.min(
+                c.getResources().getDisplayMetrics().widthPixels - dp(c, 60),
+                dp(c, 460));
         android.widget.FrameLayout.LayoutParams lp = new android.widget.FrameLayout.LayoutParams(
-                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                cardWidth,
                 android.view.ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.gravity = android.view.Gravity.CENTER;
         host.addView(card, lp);
         d.setContentView(host);
 
+        Edge.styleDialog(d, host);
         android.view.Window w = d.getWindow();
         if (w != null) {
             w.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
-            w.addFlags(android.view.WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
             if (android.os.Build.VERSION.SDK_INT >= 31) {
-                // 真·背景模糊：直接把 Activity 后面的内容糊在弹窗下面
+                // 系统跨窗口模糊：弹窗后面的 Activity 由 WindowManager 直接糊掉。
                 try {
                     w.addFlags(android.view.WindowManager.LayoutParams.FLAG_BLUR_BEHIND);
-                    w.setBackgroundBlurRadius(dp(c, 15));
+                    w.setBackgroundBlurRadius(dp(c, 20));
                     host.setBackgroundColor(0x33000000);
                 } catch (Throwable ignored) {
                     host.setBackgroundColor(0x59000000);
                 }
             }
-            w.setLayout(android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                    android.view.ViewGroup.LayoutParams.MATCH_PARENT);
-            w.setStatusBarColor(Color.TRANSPARENT);
-            w.setNavigationBarColor(Color.TRANSPARENT);
-            if (android.os.Build.VERSION.SDK_INT >= 30
-                    && w.getInsetsController() != null) {
-                int mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
-                        | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
-                w.getInsetsController().setSystemBarsAppearance(mask, mask);
-            }
         }
+        d.setOnShowListener(new android.content.DialogInterface.OnShowListener() {
+            public void onShow(android.content.DialogInterface dialog) {
+                HighRefresh.applyDialog(d);
+                card.animate().cancel();
+                card.setAlpha(0f);
+                card.setScaleX(0.94f);
+                card.setScaleY(0.94f);
+                card.setTranslationY(dp(c, 10));
+                card.animate()
+                        .alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
+                        .setDuration(300)
+                        .setInterpolator(new android.view.animation.OvershootInterpolator(0.42f))
+                        .start();
+            }
+        });
         return d;
     }
 
@@ -286,13 +368,18 @@ public class Ui {
 
     public static class Toggle extends View {
         private boolean on;
+        private float progress;
         private final ToggleListener l;
         private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF r = new RectF();
+        private android.animation.ValueAnimator animator;
+        private static final android.animation.ArgbEvaluator COLOR_EVAL =
+                new android.animation.ArgbEvaluator();
 
         public Toggle(Context c, boolean init, ToggleListener l) {
             super(c);
             this.on = init;
+            this.progress = init ? 1f : 0f;
             this.l = l;
             setClickable(true);
         }
@@ -302,7 +389,21 @@ public class Ui {
         public void setOn(boolean v) {
             if (on == v) return;
             on = v;
-            invalidate();
+            animateTo(v ? 1f : 0f);
+        }
+
+        private void animateTo(float target) {
+            if (animator != null) animator.cancel();
+            animator = android.animation.ValueAnimator.ofFloat(progress, target);
+            animator.setDuration(230);
+            animator.setInterpolator(new android.view.animation.PathInterpolator(0.22f, 0.61f, 0.36f, 1f));
+            animator.addUpdateListener(new android.animation.ValueAnimator.AnimatorUpdateListener() {
+                public void onAnimationUpdate(android.animation.ValueAnimator animation) {
+                    progress = (Float) animation.getAnimatedValue();
+                    invalidate();
+                }
+            });
+            animator.start();
         }
 
         @Override
@@ -310,12 +411,13 @@ public class Ui {
             float w = getWidth(), h = getHeight();
             float rad = h / 2f;
             p.setStyle(Paint.Style.FILL);
-            p.setColor(on ? PRIMARY : 0xFFE3E8F0);
+            int track = (Integer) COLOR_EVAL.evaluate(progress, 0xFFE3E8F0, PRIMARY);
+            p.setColor(track);
             r.set(0, 0, w, h);
             cv.drawRoundRect(r, rad, rad, p);
             float rr = rad - dp(getContext(), 3);
             p.setColor(0xFFFFFFFF);
-            float cx = on ? (w - rad) : rad;
+            float cx = rad + (w - rad * 2f) * progress;
             cv.drawCircle(cx, h / 2f, rr, p);
         }
 
@@ -324,7 +426,7 @@ public class Ui {
             if (e.getAction() == MotionEvent.ACTION_UP) {
                 performClick();
                 on = !on;
-                invalidate();
+                animateTo(on ? 1f : 0f);
                 if (l != null) l.onToggle(on);
             }
             return true;

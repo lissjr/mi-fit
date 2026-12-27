@@ -22,6 +22,7 @@ public class PullRoot extends FrameLayout {
     private float y0;
     private boolean armed;
     private boolean fired;
+    private boolean excludedGesture;
     private final float th;
 
     private final RefreshDot dot;
@@ -37,9 +38,20 @@ public class PullRoot extends FrameLayout {
         addView(dot, lp);
         dot.setTranslationY(-Ui.dp(c, 60));
         dot.setAlpha(0f);
+        dot.setScaleX(0.82f);
+        dot.setScaleY(0.82f);
     }
 
     public void setPage(ScrollView s) { cur = s; }
+
+    /** 账号堆叠等自带纵向手势的区域，在按下期间临时屏蔽外层下拉刷新。 */
+    public void setGestureExcluded(boolean excluded) {
+        excludedGesture = excluded;
+        if (excluded) {
+            armed = false;
+            dot.animate().translationY(hideY()).alpha(0f).setDuration(160).start();
+        }
+    }
 
     public void setAction(String tip, Runnable r) {
         this.tip = tip;
@@ -61,7 +73,10 @@ public class PullRoot extends FrameLayout {
             public void run() {
                 if (spinAnim != null) { spinAnim.cancel(); spinAnim = null; }
                 fired = false;
-                dot.animate().translationY(hideY()).alpha(0f).setDuration(240).start();
+                dot.setSpinning(false);
+                dot.setProgress(0f);
+                dot.animate().translationY(hideY()).alpha(0f).scaleX(0.82f).scaleY(0.82f)
+                        .setDuration(240).start();
             }
         }, 120);
     }
@@ -70,11 +85,16 @@ public class PullRoot extends FrameLayout {
         float p = Math.min(1f, dy / (th * 1.7f));
         dot.setAlpha(p);
         dot.setTranslationY(hideY() + (upY() - hideY()) * p);
-        dot.setAngle(p * 180f);
+        dot.setProgress(p);
+        float s = 0.82f + 0.18f * p;
+        dot.setScaleX(s);
+        dot.setScaleY(s);
     }
 
     private void spin() {
         if (spinAnim != null) spinAnim.cancel();
+        dot.setProgress(1f);
+        dot.setSpinning(true);
         spinAnim = ValueAnimator.ofFloat(0f, 360f);
         spinAnim.setDuration(760);
         spinAnim.setRepeatCount(ValueAnimator.INFINITE);
@@ -90,7 +110,10 @@ public class PullRoot extends FrameLayout {
         postDelayed(new Runnable() {
             public void run() {
                 if (spinAnim != null) { spinAnim.cancel(); spinAnim = null; }
-                dot.animate().translationY(hideY()).alpha(0f).setDuration(240).start();
+                dot.setSpinning(false);
+                dot.setProgress(0f);
+                dot.animate().translationY(hideY()).alpha(0f).scaleX(0.82f).scaleY(0.82f)
+                        .setDuration(240).start();
             }
         }, delay);
     }
@@ -102,9 +125,11 @@ public class PullRoot extends FrameLayout {
                 y0 = e.getY();
                 armed = false;
                 fired = false;
+                excludedGesture = false;
                 break;
             case MotionEvent.ACTION_MOVE:
-                if (spinAnim == null && cur != null && cur.getScrollY() <= 0) {
+                if (!excludedGesture && spinAnim == null
+                        && cur != null && cur.getScrollY() <= 0) {
                     float dy = e.getY() - y0;
                     if (dy > 0) {
                         if (dy > th) armed = true;
@@ -122,9 +147,12 @@ public class PullRoot extends FrameLayout {
                     if (onRefresh != null) onRefresh.run();
                     retract(1400);
                 } else if (spinAnim == null) {
-                    dot.animate().translationY(hideY()).alpha(0f).setDuration(200).start();
+                    dot.setProgress(0f);
+                    dot.animate().translationY(hideY()).alpha(0f).scaleX(0.82f).scaleY(0.82f)
+                            .setDuration(200).start();
                 }
                 armed = false;
+                excludedGesture = false;
                 break;
             default:
                 break;

@@ -54,8 +54,16 @@ public class HealthPage extends ScrollView {
         body.addView(t);
     }
 
-    /** 用一份数据整页重画 */
+    /** 用一份数据整页重画：UI 已迁 Compose，数据计算仍在 Java/Health。 */
     public void render(Health h, String sync) {
+        body.removeAllViews();
+        body.addView(HealthCompose.createView(a, h, sync),
+                new LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    @SuppressWarnings("unused")
+    private void renderLegacy(Health h, String sync) {
         body.removeAllViews();
         stamp = Ui.tv(a, sync, 11.5f, Ui.SUB, false);
         stamp.setPadding(dp(4), 0, 0, dp(9));
@@ -91,8 +99,10 @@ public class HealthPage extends ScrollView {
             r3.addView(kpiCard("体重", String.format("%.2f", h.kg), "kg",
                     sub.length() == 0 ? "只有体重，没有体成分" : sub, C_WEIGHT, null), half());
             if (h.bodyFat > 0) {
-                String sub2 = "";
-                if (h.bmiVal > 0) sub2 = String.format("BMI %.1f", h.bmiVal);
+                String sub2 = h.fatTs > 0
+                        ? new java.text.SimpleDateFormat("MM-dd", java.util.Locale.US)
+                                .format(new java.util.Date(h.fatTs * 1000L)) + " 体脂秤"
+                        : "";
                 r3.addView(kpiCard("体脂率", String.format("%.1f", h.bodyFat), "%", sub2, C_FAT, null), half());
             } else {
                 r3.addView(new View(a), half());
@@ -166,7 +176,7 @@ public class HealthPage extends ScrollView {
     }
 
     private View kpiCard(String title, String big, String unit, String sub, int color, String tag) {
-        LinearLayout c = new LinearLayout(a);
+        GlassCardLayout c = new GlassCardLayout(a);
         c.setOrientation(LinearLayout.VERTICAL);
         c.setBackground(Ui.glass(a, Ui.GLASS_HI, 16));
         c.setElevation(0);
@@ -183,19 +193,10 @@ public class HealthPage extends ScrollView {
         head.addView(Ui.tv(a, title, 12, Ui.SUB, false));
         c.addView(head);
 
-        LinearLayout num = new LinearLayout(a);
-        num.setOrientation(LinearLayout.HORIZONTAL);
-        num.setGravity(Gravity.BOTTOM);
-        num.setPadding(0, dp(4), 0, dp(1));
-        TextView b = Ui.tv(a, big, 25, Ui.TXT, true);
-        b.setTypeface(Font.heavy(a));
-        num.addView(b);
-        if (unit != null && unit.length() > 0) {
-            TextView u = Ui.tv(a, " " + unit, 11, Ui.SUB, false);
-            u.setPadding(0, 0, 0, dp(4));
-            num.addView(u);
-        }
-        c.addView(num);
+        TextView valueTv = Ui.numberUnit(a, big, unit, 25, 17, true);
+        valueTv.setPadding(0, dp(4), 0, dp(1));
+        c.addView(valueTv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         TextView s = Ui.tv(a, sub == null ? "" : sub, 10.5f, Ui.SUB, false);
         s.setSingleLine(false);
@@ -211,7 +212,7 @@ public class HealthPage extends ScrollView {
     }
 
     private View chartCard(String title, List<double[]> ser, double lo, double hi, int color, String sub) {
-        LinearLayout c = new LinearLayout(a);
+        GlassCardLayout c = new GlassCardLayout(a);
         c.setOrientation(LinearLayout.VERTICAL);
         c.setBackground(Ui.glass(a, Ui.GLASS_HI, 16));
         c.setElevation(0);
@@ -242,7 +243,7 @@ public class HealthPage extends ScrollView {
     }
 
     private View sleepCard(Health h) {
-        LinearLayout c = new LinearLayout(a);
+        GlassCardLayout c = new GlassCardLayout(a);
         c.setOrientation(LinearLayout.VERTICAL);
         c.setBackground(Ui.glass(a, Ui.GLASS_HI, 16));
         c.setElevation(0);
@@ -320,7 +321,7 @@ public class HealthPage extends ScrollView {
 
     /** 睡眠 HRV：昨夜值 + 近若干晚趋势 + 基线 */
     private View hrvCard(Health h) {
-        LinearLayout c = new LinearLayout(a);
+        GlassCardLayout c = new GlassCardLayout(a);
         c.setOrientation(LinearLayout.VERTICAL);
         c.setBackground(Ui.glass(a, Ui.GLASS_HI, 16));
         c.setElevation(0);

@@ -24,7 +24,7 @@ public class Weight {
             try {
                 if (s2.start(c)) ok = readInto(w, s2);
             } catch (Exception ignored) { }
-            android.util.Log.i("mfit", "weight retry ok=" + ok);
+            Lg.i("mfit", "weight retry ok=" + ok);
         }
         if (c != null) {
             w.manual = c.getSharedPreferences("mfit", Context.MODE_PRIVATE)
@@ -54,12 +54,12 @@ public class Weight {
                 public int compare(double[] a, double[] b) { return Double.compare(a[0], b[0]); }
             });
             w.loaded = true;
-            android.util.Log.i("mfit", "weight rows=" + w.list.size()
+            Lg.i("mfit", "weight rows=" + w.list.size()
                     + (w.list.isEmpty() ? "" : (" last=" + w.list.get(w.list.size() - 1)[1]
                     + "@" + (long) w.list.get(w.list.size() - 1)[0])));
             return true;
         } catch (Exception e) {
-            android.util.Log.w("mfit", "weight load fail: " + e);
+            Lg.w("mfit", "weight load fail: " + e);
             return false;
         }
     }
@@ -90,7 +90,7 @@ public class Weight {
                     public int compare(double[] a, double[] b) { return Double.compare(a[0], b[0]); }
                 });
                 w.loaded = true;
-                android.util.Log.i("mfit", "weight from cache n=" + w.list.size());
+                Lg.i("mfit", "weight from cache n=" + w.list.size());
             } else {
                 w = load(c, sh);
             }

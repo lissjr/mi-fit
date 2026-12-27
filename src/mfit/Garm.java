@@ -139,12 +139,12 @@ public class Garm {
             String tok = jsonField(r.body, "access_token");
             if (tok != null && tok.length() > 20) {
                 saveToken(c, tok);
-                android.util.Log.i("mfit", "garmin token refreshed");
+                Lg.i("mfit", "garmin token refreshed");
                 return true;
             }
-            android.util.Log.w("mfit", "garmin refresh fail code=" + r.code);
+            Lg.w("mfit", "garmin refresh fail code=" + r.code);
         } catch (Exception e) {
-            android.util.Log.w("mfit", "garmin refresh err " + e.getMessage());
+            Lg.w("mfit", "garmin refresh err " + e.getMessage());
         }
         return false;
     }
@@ -166,11 +166,11 @@ public class Garm {
             String t = login(u, p);
             if (t != null && t.length() > 20) {
                 saveToken(c, t);
-                android.util.Log.i("mfit", "garmin relogin ok");
+                Lg.i("mfit", "garmin relogin ok");
                 return true;
             }
         } catch (Exception e) {
-            android.util.Log.w("mfit", "garmin relogin fail " + e.getMessage());
+            Lg.w("mfit", "garmin relogin fail " + e.getMessage());
         }
         return false;
     }
@@ -178,6 +178,28 @@ public class Garm {
     /** 有没有办法自动恢复登录（OAuth1 凭据或记住的账号都用不上就是没有） */
     public static boolean canAutoLogin(Context c) {
         return hasOAuth1(c) || Vault.on(c);
+    }
+
+    /** 佳明社交资料头像；失败返回空串，不影响上传和同步。 */
+    public static String profileAvatar(Context c) {
+        try {
+            String tok = ensureToken(c);
+            if (tok == null || tok.length() < 20) return "";
+            Map<String, String> h = new HashMap<String, String>();
+            h.put("Authorization", "Bearer " + tok);
+            h.put("User-Agent", "GCM-Android");
+            Resp r = req("GET", api + "/userprofile-service/socialProfile", h, null);
+            if (r.code != 200 || r.body == null) return "";
+            org.json.JSONObject o = new org.json.JSONObject(r.body);
+            for (String k : new String[]{"profileImageUrlLarge", "profileImageUrlMedium",
+                    "profileImageUrlSmall", "avatarUrl", "profileImageUrl"}) {
+                String u = o.optString(k, "");
+                if (u.startsWith("http")) return u;
+            }
+        } catch (Exception e) {
+            Lg.i("mfit", "garmin avatar fail " + e);
+        }
+        return "";
     }
 
     // ---------- HTTP ----------
@@ -450,7 +472,7 @@ public class Garm {
             return df.format(new java.util.Date(bestDate))
                     + "  " + String.format(java.util.Locale.US, "%.1f", kg) + " kg";
         } catch (Exception e) {
-            android.util.Log.w("mfit", "latestWeight fail " + e.getMessage());
+            Lg.w("mfit", "latestWeight fail " + e.getMessage());
             return "";
         }
     }
@@ -521,4 +543,5 @@ public class Garm {
         res.ok = (r.code >= 200 && r.code < 300);
         return res;
     }
+
 }

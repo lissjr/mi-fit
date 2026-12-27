@@ -3,29 +3,32 @@ package com.hanxing.mifit;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
-import android.graphics.Path;
 import android.graphics.RectF;
 import android.view.View;
 
-/** 下拉刷新的圆形箭头：白色圆底 + 橙色圆环 + 箭头，可整体旋转 */
+/** 下拉刷新指示器：玻璃圆底 + 克制的橙色进度弧，不使用硬阴影和箭头。 */
 public class RefreshDot extends View {
 
-    private final Paint bg = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint head = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Path tri = new Path();
-    private float angle = 0;
+    private final Paint track = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint active = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final RectF arcRect = new RectF();
+    private float angle;
+    private float progress;
+    private boolean spinning;
 
     public RefreshDot(Context c) {
         super(c);
-        setLayerType(LAYER_TYPE_SOFTWARE, null);
-        bg.setColor(0xFFFFFFFF);
-        bg.setShadowLayer(Ui.dp(c, 3), 0, Ui.dp(c, 1), 0x33000000);
-        ring.setColor(0xFFF07A2F);
-        ring.setStyle(Paint.Style.STROKE);
-        ring.setStrokeWidth(Ui.dp(c, 2.6f));
-        ring.setStrokeCap(Paint.Cap.ROUND);
-        head.setColor(0xFFF07A2F);
+        setBackground(Glass.circle(false));
+        float stroke = Ui.dp(c, 2.7f);
+        track.setStyle(Paint.Style.STROKE);
+        track.setStrokeWidth(stroke);
+        track.setStrokeCap(Paint.Cap.ROUND);
+        track.setColor(0x1F26384A);
+
+        active.setStyle(Paint.Style.STROKE);
+        active.setStrokeWidth(stroke);
+        active.setStrokeCap(Paint.Cap.ROUND);
+        active.setColor(GlassTokens.ACCENT);
     }
 
     public void setAngle(float a) {
@@ -33,28 +36,36 @@ public class RefreshDot extends View {
         invalidate();
     }
 
+    public void setProgress(float p) {
+        progress = Math.max(0f, Math.min(1f, p));
+        invalidate();
+    }
+
+    public void setSpinning(boolean value) {
+        spinning = value;
+        invalidate();
+    }
+
     @Override
     protected void onDraw(Canvas c) {
-        float cx = getWidth() / 2f, cy = getHeight() / 2f;
-        float r = Math.min(cx, cy);
-        float pad = Ui.dp(getContext(), 5);
-        c.save();
-        c.rotate(angle, cx, cy);
-        c.drawCircle(cx, cy, r - Ui.dp(getContext(), 1.5f), bg);
-        RectF rf = new RectF(cx - r + pad, cy - r + pad, cx + r - pad, cy + r - pad);
-        // 圆环留一个缺口放箭头
-        c.drawArc(rf, -100, 250, false, ring);
-        // 箭头：指在圆环端点
-        float rr = r - pad;
-        float ax = cx + (float) Math.cos(Math.toRadians(-100)) * rr;
-        float ay = cy + (float) Math.sin(Math.toRadians(-100)) * rr;
-        float s = Ui.dp(getContext(), 4.2f);
-        tri.reset();
-        tri.moveTo(ax + s, ay - s * 1.2f);
-        tri.lineTo(ax - s, ay);
-        tri.lineTo(ax + s, ay + s * 1.2f);
-        tri.close();
-        c.drawPath(tri, head);
-        c.restore();
+        float cx = getWidth() / 2f;
+        float cy = getHeight() / 2f;
+        float stroke = active.getStrokeWidth();
+        float inset = Ui.dp(getContext(), 8f) + stroke / 2f;
+        arcRect.set(cx - getWidth() / 2f + inset,
+                cy - getHeight() / 2f + inset,
+                cx + getWidth() / 2f - inset,
+                cy + getHeight() / 2f - inset);
+
+        c.drawArc(arcRect, 0f, 360f, false, track);
+        if (spinning) {
+            c.save();
+            c.rotate(angle, cx, cy);
+            c.drawArc(arcRect, -90f, 258f, false, active);
+            c.restore();
+        } else {
+            float sweep = 24f + 312f * progress;
+            c.drawArc(arcRect, -90f, sweep, false, active);
+        }
     }
 }

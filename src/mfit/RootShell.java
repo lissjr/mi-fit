@@ -19,19 +19,26 @@ public class RootShell {
     private BufferedReader out;
     private File tmp;
     private boolean ok = false;
+    /** 每个实例用自己的中转文件名：两个线程同时读库时不会互相删掉对方正在读的文件 */
+    private static final java.util.concurrent.atomic.AtomicInteger SEQ =
+            new java.util.concurrent.atomic.AtomicInteger();
+    private final int id = SEQ.incrementAndGet();
 
     /** 清掉历史遗留的库页中转文件（旧版读完没删，里面是原始隐私数据） */
     public static void cleanLeftovers(Context ctx) {
         File d = new File(ctx.getFilesDir(), "cache");
-        for (String n : new String[]{"slice.bin", "pages.bin", "cat.bin"}) {
-            File f = new File(d, n);
-            if (f.exists()) f.delete();
+        File[] kids = d.listFiles();
+        if (kids != null) {
+            for (File f : kids) {
+                String n = f.getName();
+                if (n.startsWith("slice") || n.startsWith("pages") || n.startsWith("cat")) f.delete();
+            }
         }
         // 早期版本在这里放过两个指向小米运动健康库的软链接，现在走 root 直读，不需要了
         File web = new File(ctx.getFilesDir(), "web");
         if (web.exists()) {
-            File[] kids = web.listFiles();
-            if (kids != null) for (File k : kids) k.delete();
+            File[] ws = web.listFiles();
+            if (ws != null) for (File k : ws) k.delete();
             web.delete();
         }
     }
@@ -60,7 +67,7 @@ public class RootShell {
                 {"-c", "/system/bin/nsenter -t 1 -m -- sh"},
                 {"-c", "sh"}
         };
-        android.util.Log.i("mfit", "root PATH=" + System.getenv("PATH"));
+        Lg.i("mfit", "root PATH=" + System.getenv("PATH"));
         String goodSu = null;      // 某个路径真能起进程后只用它，免得反复弹授权框
         boolean sawRoot = false;   // su 确实给到了 root，只是没看见库目录
         String sawMode = null;
@@ -84,11 +91,11 @@ public class RootShell {
                     if (probe == null) {
                         // 授权框弹出来没人点：su 本身是好的，换启动方式也不会变好，直接收手
                         why = "auth";
-                        android.util.Log.i("mfit", "root try [" + tag + "] 超时（授权框没点）");
+                        Lg.i("mfit", "root try [" + tag + "] 超时（授权框没点）");
                         try { p.destroyForcibly(); } catch (Exception ignored) {}
                         break outer;
                     }
-                    android.util.Log.i("mfit", "root try [" + tag + "] -> " + probe.replace('\n', ' ').trim());
+                    Lg.i("mfit", "root try [" + tag + "] -> " + probe.replace('\n', ' ').trim());
                     if (probe.contains(":ok:")) {
                         ok = true;
                         mode = tag;
@@ -106,12 +113,12 @@ public class RootShell {
                             || probe.toLowerCase().contains("denied")
                             || probe.toLowerCase().contains("not allowed")) {
                         why = "deny";   // su 被拒：root 管理器里没给这个 App 授权
-                        android.util.Log.i("mfit", "root try [" + tag + "] 被拒，停手");
+                        Lg.i("mfit", "root try [" + tag + "] 被拒，停手");
                         break outer;
                     }
                     why = "nosu";
                 } catch (Exception e) {
-                    android.util.Log.i("mfit", "root try [" + tag + "] ERR " + e);
+                    Lg.i("mfit", "root try [" + tag + "] ERR " + e);
                     why = "nosu";
                 }
             }
@@ -186,7 +193,7 @@ public class RootShell {
     /** 让 root 把 [off, off+len) 写到 cache/slice.bin，然后读回来 */
     public synchronized byte[] slice(String path, long off, int len) throws Exception {
         if (!ok) throw new Exception("root shell 未就绪");
-        File f = new File(tmp, "slice.bin");
+        File f = new File(tmp, "slice-" + id + ".bin");
         long bs, skip, cnt;
         if (off % 4096 == 0 && len % 4096 == 0) { bs = 4096; skip = off / 4096; cnt = len / 4096; }
         else if (off % 512 == 0 && len % 512 == 0) { bs = 512; skip = off / 512; cnt = len / 512; }
@@ -196,7 +203,7 @@ public class RootShell {
                 " skip=" + skip + " count=" + cnt + " 2>&1; echo rc=$?");
         if (!f.exists() || f.length() == 0) {
             // dd 原文只进 logcat，界面由上层用 Server.why 说明原因
-            android.util.Log.i("mfit", "dd fail @" + off + " [" + String.valueOf(out).replace('\n', ' ') + "]");
+            Lg.i("mfit", "dd fail @" + off + " [" + String.valueOf(out).replace('\n', ' ') + "]");
             throw new Exception("库文件没读出来");
         }
         byte[] b = new byte[(int) f.length()];
@@ -224,7 +231,7 @@ public class RootShell {
     public synchronized byte[] pages(String path, long[] pgs, int pageSize) throws Exception {
         if (!ok) throw new Exception("root shell 未就绪");
         if (pgs == null || pgs.length == 0) return new byte[0];
-        File f = new File(tmp, "pages.bin");
+        File f = new File(tmp, "pages-" + id + ".bin");
         if (f.exists()) f.delete();
         StringBuilder sb = new StringBuilder(64 * pgs.length + 32);
         sb.append(": > '").append(f.getAbsolutePath()).append("'");
@@ -253,7 +260,7 @@ public class RootShell {
     public synchronized byte[] cat(String path) {
         if (!ok) return null;
         try {
-            File f = new File(tmp, "cat.bin");
+            File f = new File(tmp, "cat-" + id + ".bin");
             if (f.exists()) f.delete();
             cmd("cat '" + path + "' > '" + f.getAbsolutePath() + "' 2>/dev/null");
             if (!f.exists() || f.length() == 0) return null;

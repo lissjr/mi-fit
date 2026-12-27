@@ -9,7 +9,7 @@ import java.util.Map;
  * 只读 SQLite 解析：需要哪一页就让 root shell 把那一页写到 cache 再读（不整库载入）。
  * 算法与网页版 sqlite.js 一致。
  */
-public class Db {
+public class Db implements Src {
     private final Map<Long, byte[]> cache = new HashMap<Long, byte[]>();
     private final Map<String, Object[]> tableCache = new HashMap<String, Object[]>();
     private byte[] pre;        // 预读的尾部大块
@@ -50,13 +50,13 @@ public class Db {
                 pre = b;
                 preFrom = from;
                 prePages = n;
-                android.util.Log.i("mfit", "preload from=" + from + " pages=" + n
+                Lg.i("mfit", "preload from=" + from + " pages=" + n
                         + " bytes=" + b.length + " total=" + (size / 1024 / 1024) + "MB");
             } else {
-                android.util.Log.w("mfit", "preload short n=" + n + " got=" + (b == null ? -1 : b.length));
+                Lg.w("mfit", "preload short n=" + n + " got=" + (b == null ? -1 : b.length));
             }
         } catch (Exception e) {
-            android.util.Log.w("mfit", "preload fail " + e);
+            Lg.w("mfit", "preload fail " + e);
         }
     }
 
@@ -81,7 +81,10 @@ public class Db {
         if (c != null && c.length >= len) return c;
         ioCount++;
         byte[] out = sh.slice(path, off, len);
-        if (out == null) throw new Exception("读取失败 @" + off);
+        if (out == null) {
+            Lg.i("mfit", "db read null @" + off + " path=" + path);
+            throw new Exception("库文件没读出来");
+        }
         if (cache.size() > 3000) cache.clear();
         cache.put(off, out);
         return out;
@@ -387,7 +390,7 @@ public class Db {
                 }
             }
         }
-        android.util.Log.i("mfit", "tail " + table + " dd=" + (ioCount - io0)
+        Lg.i("mfit", "tail " + table + " dd=" + (ioCount - io0)
                 + " pre=" + preHits + " rows=" + rows.size() + "/" + limit + " leafPg=" + leaf);
         return rows;
     }

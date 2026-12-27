@@ -49,6 +49,9 @@ public class MapView extends View {
     private boolean ready = false;
     private boolean fitted = false;
     private boolean scaling = false;
+    private boolean userMoved = false;      // 用户拖动/缩放过后就不再自动居中
+    private long tapT;
+    private float tapX, tapY;
 
     private final LruCache<String, Bitmap> tiles = new LruCache<String, Bitmap>(128);
     private final Set<String> pending = new HashSet<String>();
@@ -127,7 +130,17 @@ public class MapView extends View {
         vmin = lo; vmax = hi;
         ready = !pts.isEmpty();
         fitted = false;
+        userMoved = false;
         if (ready && getWidth() > 0) fit();
+        if (ready) {
+            // 首次进详情时控件可能还没量到尺寸，等一帧再适配，避免地图落在视口外
+            post(new Runnable() {
+                public void run() {
+                    if (ready && !fitted) fit();
+                    invalidate();
+                }
+            });
+        }
         invalidate();
     }
 
@@ -159,7 +172,48 @@ public class MapView extends View {
     }
 
     public void reset() {
+        userMoved = false;
         if (ready) { fit(); postInvalidateOnAnimation(); }
+    }
+
+    /** 双击：以手指位置为中心放大/还原 */
+    public void zoomAt(final float fx, final float fy, final float delta) {
+        final float from = zoom;
+        final float to = (float) clampZ(zoom + delta);
+        if (Math.abs(to - from) < 0.01f) return;
+        userMoved = true;
+        ValueAnimator va = ValueAnimator.ofFloat(from, to);
+        va.setDuration(200);
+        va.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+            public void onAnimationUpdate(ValueAnimator a) {
+                float v = (Float) a.getAnimatedValue();
+                scaling = true;
+                scaleAround(fx, fy, v);
+                if (a.getAnimatedFraction() >= 1f) {
+                    scaling = false;
+                    settle();
+                }
+            }
+        });
+        va.start();
+    }
+
+    /** 松手后的惯性：和佳明一样能甩一下继续滑 */
+    private void fling(final float vx, final float vy) {
+        final float[] v = {vx, vy};
+        post(new Runnable() {
+            public void run() {
+                if (Math.abs(v[0]) < 40 && Math.abs(v[1]) < 40) { settle(); return; }
+                double s = 256 * Math.pow(2, zoom);
+                cnx -= (v[0] * 0.016) / s;
+                cny -= (v[1] * 0.016) / s;
+                v[0] *= 0.92f;
+                v[1] *= 0.92f;
+                userMoved = true;
+                postInvalidateOnAnimation();
+                postDelayed(this, 16);
+            }
+        });
     }
 
     private static double clampZ(double z) {
@@ -196,7 +250,7 @@ public class MapView extends View {
 
     /** f 为 0(慢)→1(快) 的连续插值，输出佳明式渐变色 */
     private int colorOf(double v) {
-        if (v <= 0) return 0xCCBFC5CE;
+        if (v <= 0) return 0xFF2F6BD8;    // 没速度数据时用纯蓝画整条轨迹，别淡成看不见
         double f = (vmax <= vmin) ? 0.5 : (v - vmin) / (vmax - vmin);
         if (!bySpeed) f = 1 - f;          // 配速数值越小越快
         return ramp(f);
@@ -217,26 +271,24 @@ public class MapView extends View {
     }
 
     private void fit() {
-        double mnLat = 90, mxLat = -90, mnLng = 180, mxLng = -180;
+        // 直接用绘制用的墨卡托坐标(p[4]/p[5])算范围和中心，保证视图和数据完全同一套坐标
+        double mnx = 1e9, mxx = -1e9, mny = 1e9, mxy = -1e9;
         for (double[] p : pts) {
-            mnLat = Math.min(mnLat, p[0]); mxLat = Math.max(mxLat, p[0]);
-            mnLng = Math.min(mnLng, p[1]); mxLng = Math.max(mxLng, p[1]);
+            mnx = Math.min(mnx, p[4]); mxx = Math.max(mxx, p[4]);
+            mny = Math.min(mny, p[5]); mxy = Math.max(mxy, p[5]);
         }
+        if (mnx > mxx) return;
         int w = Math.max(1, getWidth()), h = Math.max(1, getHeight());
-        double[] a = merc(mxLat, mnLng);
-        double[] b = merc(mnLat, mxLng);
         double zz = 17;
         for (zz = 17; zz >= ZMIN; zz -= 0.05) {
             double s = 256 * Math.pow(2, zz);
-            double tw = (b[0] - a[0]) * s, th = (b[1] - a[1]) * s;
-            if (tw <= w - 30 && th <= h - 30) break;
+            if ((mxx - mnx) * s <= w - 30 && (mxy - mny) * s <= h - 30) break;
         }
         zoom = (float) clampZ(zz);
         drawZi = (int) clampZ(Math.round(zoom));
-        cnx = (a[0] + b[0]) / 2;
-        cny = (a[1] + b[1]) / 2;
+        cnx = (mnx + mxx) / 2;
+        cny = (mny + mxy) / 2;
         fitted = true;
-
     }
 
     /** 经纬度 → 墨卡托归一化坐标（只跟点有关，与缩放级别无关） */
@@ -262,6 +314,16 @@ public class MapView extends View {
             pTxt.setTextSize(Ui.dp(getContext(), 13.4f));
             c.drawText("这一场没有 GPS 轨迹", 20, getHeight() / 2f, pTxt);
             return;
+        }
+        if (fitted && !userMoved && pts.size() > 1) {
+            // 每帧按当前点重新居中：布局/尺寸或数据变化都不会把轨迹推到视口外
+            double mnx = 1e9, mxx = -1e9, mny = 1e9, mxy = -1e9;
+            for (double[] p : pts) {
+                mnx = Math.min(mnx, p[4]); mxx = Math.max(mxx, p[4]);
+                mny = Math.min(mny, p[5]); mxy = Math.max(mxy, p[5]);
+            }
+            cnx = (mnx + mxx) / 2;
+            cny = (mny + mxy) / 2;
         }
         int w = getWidth(), h = getHeight();
         double s = 256 * Math.pow(2, zoom);
@@ -315,12 +377,15 @@ public class MapView extends View {
         // 轨迹：按屏幕像素抽稀，避免几千段逐帧重复绘制
         float[] prev = null;
         double[] prevP = null;
+        int drawn = 0;
         for (int i = 0; i < pts.size(); i++) {
             double[] p = pts.get(i);
             float[] sp = screenOf(p);
-            if (prev != null) {
+            if (prev != null && !Float.isNaN(sp[0]) && !Float.isNaN(sp[1])
+                    && !Float.isNaN(prev[0]) && !Float.isNaN(prev[1])) {
                 pLine.setColor(colorOf(value(prevP[2])));
                 c.drawLine(prev[0], prev[1], sp[0], sp[1], pLine);
+                drawn++;
             }
             prev = sp;
             prevP = p;
@@ -389,6 +454,8 @@ public class MapView extends View {
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         if (sgd != null && e.getPointerCount() > 1) {
+            scaling = true;
+            userMoved = true;
             sgd.onTouchEvent(e);
             return true;                      // 双指期间交给缩放，不做平移
         }
@@ -400,27 +467,53 @@ public class MapView extends View {
             case MotionEvent.ACTION_DOWN:
                 lastX = e.getX();
                 lastY = e.getY();
+                lastVx = 0;
+                lastVy = 0;
                 ViewParent p = getParent();
                 if (p != null) p.requestDisallowInterceptTouchEvent(true);   // 别让外层 ScrollView 抢手势
                 return true;
             case MotionEvent.ACTION_MOVE:
                 double s = 256 * Math.pow(2, zoom);
-                cnx -= (e.getX() - lastX) / s;
-                cny -= (e.getY() - lastY) / s;
+                float dx = e.getX() - lastX, dy = e.getY() - lastY;
+                cnx -= dx / s;
+                cny -= dy / s;
+                lastVx = dx / 0.016f;          // 简单估速度，松手后接着甩
+                lastVy = dy / 0.016f;
                 lastX = e.getX();
                 lastY = e.getY();
+                userMoved = true;
                 postInvalidateOnAnimation();
                 return true;
             case MotionEvent.ACTION_UP:
-            case MotionEvent.ACTION_CANCEL:
                 ViewParent pp = getParent();
                 if (pp != null) pp.requestDisallowInterceptTouchEvent(false);
+                // 双击：手指位置为中心放大一级
+                long now = android.os.SystemClock.uptimeMillis();
+                float ux = e.getX(), uy = e.getY();
+                boolean dbl = now - tapT < 300 && Math.abs(ux - tapX) < dp(36) && Math.abs(uy - tapY) < dp(36);
+                tapT = dbl ? 0 : now;
+                tapX = ux;
+                tapY = uy;
+                if (dbl) {
+                    zoomAt(ux, uy, zoom < 18.6f ? 1f : -2f);
+                    return true;
+                }
+                if (Math.abs(lastVx) > 400 || Math.abs(lastVy) > 400) fling(lastVx, lastVy);
+                else settle();
+                return true;
+            case MotionEvent.ACTION_CANCEL:
+                ViewParent ppp = getParent();
+                if (ppp != null) ppp.requestDisallowInterceptTouchEvent(false);
                 settle();
                 return true;
             default:
                 return true;
         }
     }
+
+    private float lastVx, lastVy;
+
+    private int dp(float v) { return Ui.dp(getContext(), v); }
 
     // ---------- 坐标转换 ----------
     private static final double A = 6378245.0;

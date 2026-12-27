@@ -5,11 +5,29 @@ import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.Path;
+import android.graphics.RectF;
 import android.view.MotionEvent;
 import android.view.View;
 
 /** 单条曲线：点一下选中、长按拖动连续扫点，和网页版一样联动所有图 */
 public class ChartView extends View {
+
+    /** 区间色带 + 各档停留时长分布。lo/hi 与曲线同单位，sec 为 5 档秒数。 */
+    public static class Zones {
+        public final double[] lo, hi;
+        public final long[] sec;
+        public final String[] labels;
+        public final int[] colors;
+
+        public Zones(double[] lo, double[] hi, long[] sec, String[] labels, int[] colors) {
+            this.lo = lo;
+            this.hi = hi;
+            this.sec = sec;
+            this.labels = labels;
+            this.colors = colors;
+        }
+    }
+
     public interface OnCursor {
         void onCursor(int idx);
     }
@@ -22,11 +40,14 @@ public class ChartView extends View {
     private final Paint pTxt = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pGrid = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pBubble = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pBand = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint pBar = new Paint(Paint.ANTI_ALIAS_FLAG);
     private String unit = "";
     private int color = 0xFF2F7CF6;
     private int cursor = -1;
     private OnCursor listener;
     private boolean paceMode;     // 配速：越小越快，画的时候翻转
+    private Zones zones;
 
     private final int padL, padR, padT, padB;
 
@@ -58,6 +79,12 @@ public class ChartView extends View {
 
     public void setPaceMode(boolean b) { paceMode = b; }
 
+    public void setZones(Zones z) {
+        zones = z;
+        requestLayout();
+        invalidate();
+    }
+
     public void setCursor(int idx) {
         if (idx == cursor) return;
         cursor = idx;
@@ -71,7 +98,7 @@ public class ChartView extends View {
     @Override
     protected void onMeasure(int w, int h) {
         int width = MeasureSpec.getSize(w);
-        setMeasuredDimension(width, dp(150));
+        setMeasuredDimension(width, dp(zones != null ? 214 : 150));
     }
 
     private double vmin = 0, vmax = 0;
@@ -88,6 +115,10 @@ public class ChartView extends View {
         vmax = hi + pad;
     }
 
+    private float yOf(double v, float padT, float plotH) {
+        return padT + plotH * (float) ((vmax - v) / (vmax - vmin));
+    }
+
     @Override
     protected void onDraw(Canvas c) {
         int w = getWidth(), h = getHeight();
@@ -101,7 +132,12 @@ public class ChartView extends View {
         int n = vals.length;
         double tmax = mt[n - 1] > 0 ? mt[n - 1] : n;
         float plotW = w - padL - padR;
-        float plotH = h - padT - padB;
+        int bottomPad = zones != null ? dp(78) : padB;
+        float plotH = h - padT - bottomPad;
+        float plotBottom = padT + plotH;
+
+        // 区间色带（在网格和折线之下，裁剪到绘图区）
+        if (zones != null) drawBands(c, padL, padT, plotW, plotH);
 
         // 网格 + 纵轴标签
         pTxt.setTextSize(dp(11.2f));
@@ -122,7 +158,7 @@ public class ChartView extends View {
             int mm = (int) Math.round(mins * m / 3.0);
             String lab = mm + (m == 3 ? "分" : "");
             float tw = pTxt.measureText(lab);
-            c.drawText(lab, Math.min(x, w - padR - tw), h - dp(5), pTxt);
+            c.drawText(lab, Math.min(x, w - padR - tw), plotBottom + dp(13), pTxt);
         }
 
         // 折线（每段独立，遇到 0 断开）
@@ -132,7 +168,7 @@ public class ChartView extends View {
             double v = vals[i];
             if (v <= 0) { started = false; continue; }
             float x = padL + plotW * (float) (mt[i] / tmax);
-            float y = padT + plotH * (float) ((vmax - v) / (vmax - vmin));
+            float y = yOf(v, padT, plotH);
             if (!started) { path.moveTo(x, y); started = true; }
             else path.lineTo(x, y);
         }
@@ -142,11 +178,11 @@ public class ChartView extends View {
         if (cursor >= 0 && cursor < n) {
             double v = vals[cursor];
             float x = padL + plotW * (float) (mt[cursor] / tmax);
-            c.drawLine(x, padT, x, padT + plotH, pCur);
+            c.drawLine(x, padT, x, plotBottom, pCur);
             String label;
             if (v > 0) {
                 label = fmt(v) + (unit.length() > 0 ? " " + unit : "");
-                float y = padT + plotH * (float) ((vmax - v) / (vmax - vmin));
+                float y = yOf(v, padT, plotH);
                 pDot.setStyle(Paint.Style.FILL);
                 c.drawCircle(x, y, dp(3.5f), pDot);
             } else {
@@ -161,6 +197,71 @@ public class ChartView extends View {
             c.drawText(label, bx - tw / 2, by + dp(12), pTxt);
             pTxt.setColor(0xFF86909C);
         }
+
+        if (zones != null) drawDistribution(c, padL, plotBottom + dp(22), plotW);
+    }
+
+    private void drawBands(Canvas c, float left, float top, float plotW, float plotH) {
+        c.save();
+        c.clipRect(left, top, left + plotW, top + plotH);
+        for (int k = 0; k < 5; k++) {
+            float yHi = yOf(zones.hi[k], top, plotH);
+            float yLo = yOf(zones.lo[k], top, plotH);
+            float t = Math.min(yHi, yLo);
+            float b = Math.max(yHi, yLo);
+            int base = zones.colors[k] & 0x00FFFFFF;
+            pBand.setColor(0x20000000 | base);
+            c.drawRect(left, t, left + plotW, b, pBand);
+        }
+        c.restore();
+    }
+
+    /** 堆叠时长条 + 五列图例（档位、占比、时长）。 */
+    private void drawDistribution(Canvas c, float x0, float barTop, float plotW) {
+        long total = ZoneStats.sum(zones.sec);
+        if (total <= 0) return;
+
+        float barH = dp(9);
+        RectF barRect = new RectF(x0, barTop, x0 + plotW, barTop + barH);
+        c.save();
+        Path clip = new Path();
+        clip.addRoundRect(barRect, dp(5), dp(5), Path.Direction.CW);
+        c.clipPath(clip);
+        float x = x0;
+        for (int k = 0; k < 5; k++) {
+            float seg = plotW * (zones.sec[k] / (float) total);
+            if (seg <= 0) continue;
+            pBar.setColor(zones.colors[k]);
+            c.drawRect(x, barTop, x + seg, barTop + barH, pBar);
+            x += seg;
+        }
+        c.restore();
+
+        float colW = plotW / 5f;
+        float row1 = barTop + barH + dp(13);
+        float row2 = row1 + dp(14);
+        for (int k = 0; k < 5; k++) {
+            float cx = x0 + k * colW;
+            int color = zones.colors[k];
+
+            pDot.setColor(color);
+            c.drawCircle(cx + dp(3.5f), row1 - dp(3.5f), dp(3.5f), pDot);
+
+            long pct = Math.round(zones.sec[k] * 100f / total);
+            pTxt.setColor(0xFF4E5969);
+            pTxt.setTextSize(dp(10.5f));
+            pTxt.setTypeface(TypefaceBold());
+            c.drawText(zones.labels[k] + " " + pct + "%", cx + dp(11), row1, pTxt);
+
+            pTxt.setColor(0xFF86909C);
+            pTxt.setTextSize(dp(9.5f));
+            pTxt.setTypeface(Font.normal(getContext()));
+            c.drawText(ZoneStats.dur(zones.sec[k]), cx + dp(2), row2, pTxt);
+        }
+    }
+
+    private android.graphics.Typeface TypefaceBold() {
+        return android.graphics.Typeface.DEFAULT_BOLD;
     }
 
     private String fmt(double v) {

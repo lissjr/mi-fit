@@ -16,6 +16,7 @@ import android.graphics.Bitmap;
 import android.os.Build;
 import android.os.SystemClock;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.ViewTreeObserver;
 import android.widget.FrameLayout;
 
@@ -31,8 +32,8 @@ import android.widget.FrameLayout;
  */
 public class LiquidGlass extends FrameLayout {
 
-    private static final float CAPTURE_SCALE = 0.30f;   // 抓取分辨率，够糊就行
-    private static final int CAPTURE_MIN_MS = 12;       // 抓取节流（滚动中也要跟着更新）
+    private static final float CAPTURE_SCALE = 0.20f;   // 抓取分辨率，高模糊半径下不需要清晰背景
+    private static final int CAPTURE_MIN_MS = 33;       // 滚动中约 30fps 更新玻璃，避免软件抓背景拖垮高刷
     private static volatile long freezeUntil = 0;       // 列表滚动期间先别抓，避免掉帧
 
     /** 内容在滚动时暂停抓取，滚动停下后再补一帧 */
@@ -52,9 +53,9 @@ public class LiquidGlass extends FrameLayout {
 
     private float radiusPx = 0;
     private float blurDp = 16f;
-    private int tintTop = 0xF8FFFFFF;
-    private int tintBottom = 0xF1F5F9FE;
-    private int avgColor = 0xFFF4F8FD;
+    private int tintTop = 0xA6F2FAFF;
+    private int tintBottom = 0x8CD7E8F3;
+    private int avgColor = 0xFFEAF2F8;
 
     private Bitmap shot;
     private Canvas shotCanvas;
@@ -63,37 +64,83 @@ public class LiquidGlass extends FrameLayout {
     private boolean matDirty = true;
     private long shownHash = -1;
     private long lastCapture = 0;
+    private long lastCaptureCostMs = 0;
     private boolean capturing = false;
     private boolean ready = false;
     private boolean hasBg = false;   // 抓到的背景图里是否有内容，空图就当抓取失败
     private boolean resumePosted = false;
+    private boolean captureEnabled = true;
+    private boolean materialEnabled = true;
 
-    // ---- API 33+ 用 AGSL 做真正的边缘折射（参考 Kyant0/AndroidLiquidGlass 的做法）----
+    /** 账号叠层使用普通 Drawable 底盘，避免硬件捕获层参与 CardStack 绘制排序。 */
+    public void setMaterialEnabled(boolean enabled) {
+        materialEnabled = enabled;
+        invalidate();
+    }
+
+    /** 叠层卡只需要静态玻璃底，不能抓取相邻卡片，否则会把下层文字糊进当前卡。 */
+    public void setCaptureEnabled(boolean enabled) {
+        captureEnabled = enabled;
+        if (!enabled) {
+            ready = false;
+            hasBg = false;
+            shot = null;
+            matDirty = true;
+            invalidate();
+        }
+    }
+
+    // ---- API 33+ 边缘折射 ----
+    // SDF / circleMap / 梯度算法移植自 Kyant0/AndroidLiquidGlass 的
+    // RoundedRectRefractionShaderString（Apache-2.0），Java/View 适配层为本项目实现。
     private static final String AGSL =
             "uniform shader content;\n" +
-            "uniform float2 sz;\n" +
-            "uniform float radius;\n" +
-            "uniform float thick;\n" +
-            "uniform float strength;\n" +
-            "uniform float disp;\n" +
-            "float sdRound(float2 p, float2 b, float r) {\n" +
-            "    float2 q = abs(p) - b + r;\n" +
-            "    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;\n" +
+            "uniform float2 size;\n" +
+            "uniform float4 cornerRadii;\n" +
+            "uniform float refractionHeight;\n" +
+            "uniform float refractionAmount;\n" +
+            "float radiusAt(float2 centeredCoord, float4 radii) {\n" +
+            "    if (centeredCoord.x >= 0.0) {\n" +
+            "        if (centeredCoord.y <= 0.0) return radii.y;\n" +
+            "        else return radii.z;\n" +
+            "    } else {\n" +
+            "        if (centeredCoord.y <= 0.0) return radii.x;\n" +
+            "        else return radii.w;\n" +
+            "    }\n" +
             "}\n" +
-            "half4 main(float2 p) {\n" +
-            "    float2 c = sz * 0.5;\n" +
-            "    float2 lp = p - c;\n" +
-            "    float d = sdRound(lp, c, radius);\n" +
-            "    float dx = sdRound(lp + float2(0.7, 0.0), c, radius) - d;\n" +
-            "    float dy = sdRound(lp + float2(0.0, 0.7), c, radius) - d;\n" +
-            "    float2 n = normalize(float2(dx, dy) + float2(1e-6, 1e-6));\n" +
-            "    float rim = clamp(1.0 + d / thick, 0.0, 1.0);\n" +
-            "    float bend = rim * rim * strength;\n" +
-            "    float2 uv = p + n * bend;\n" +
-            "    half4 col = content.eval(uv);\n" +
-            "    col.r = content.eval(uv + n * bend * disp).r;\n" +
-            "    col.b = content.eval(uv - n * bend * disp).b;\n" +
-            "    return col;\n" +
+            "float sdRoundedRect(float2 coord, float2 halfSize, float radius) {\n" +
+            "    float2 cornerCoord = abs(coord) - (halfSize - float2(radius));\n" +
+            "    float outside = length(max(cornerCoord, 0.0)) - radius;\n" +
+            "    float inside = min(max(cornerCoord.x, cornerCoord.y), 0.0);\n" +
+            "    return outside + inside;\n" +
+            "}\n" +
+            "float2 gradSdRoundedRect(float2 coord, float2 halfSize, float radius) {\n" +
+            "    float2 cornerCoord = abs(coord) - (halfSize - float2(radius));\n" +
+            "    if (cornerCoord.x >= 0.0 || cornerCoord.y >= 0.0) {\n" +
+            "        return sign(coord) * normalize(max(cornerCoord, 0.0));\n" +
+            "    } else {\n" +
+            "        float gradX = step(cornerCoord.y, cornerCoord.x);\n" +
+            "        return sign(coord) * float2(gradX, 1.0 - gradX);\n" +
+            "    }\n" +
+            "}\n" +
+            "float circleMap(float x) {\n" +
+            "    return 1.0 - sqrt(max(0.0, 1.0 - x * x));\n" +
+            "}\n" +
+            "half4 main(float2 coord) {\n" +
+            "    float2 halfSize = size * 0.5;\n" +
+            "    float2 centeredCoord = coord - halfSize;\n" +
+            "    float radius = radiusAt(centeredCoord, cornerRadii);\n" +
+            "    float sd = sdRoundedRect(centeredCoord, halfSize, radius);\n" +
+            "    if (-sd >= refractionHeight) {\n" +
+            "        return content.eval(coord);\n" +
+            "    }\n" +
+            "    sd = min(sd, 0.0);\n" +
+            "    float d = circleMap(1.0 - -sd / refractionHeight) * refractionAmount;\n" +
+            "    float gradRadius = min(radius * 1.5, min(halfSize.x, halfSize.y));\n" +
+            "    float2 grad = normalize(gradSdRoundedRect(centeredCoord, halfSize, gradRadius)\n" +
+            "            + float2(1e-5, 1e-5));\n" +
+            "    float2 refractedCoord = coord + d * grad;\n" +
+            "    return content.eval(refractedCoord);\n" +
             "}\n";
 
     private android.graphics.RenderNode node;
@@ -111,7 +158,7 @@ public class LiquidGlass extends FrameLayout {
         super(c);
         setWillNotDraw(false);
         ColorMatrix cm = new ColorMatrix();
-        cm.setSaturation(1.32f);
+        cm.setSaturation(1.16f);
         shotPaint.setColorFilter(new ColorMatrixColorFilter(cm));
         rimPaint.setStyle(Paint.Style.STROKE);
         innerPaint.setStyle(Paint.Style.STROKE);
@@ -145,6 +192,38 @@ public class LiquidGlass extends FrameLayout {
         blurDp = dp;
     }
 
+    /**
+     * 把已有的顶栏/底栏整体包进实时玻璃容器，保留原 View 的 padding、insets 和布局参数。
+     * 调用前栏背景是静态 Drawable；调用后由 LiquidGlass 采样栏后的真实内容。
+     */
+    public static LiquidGlass wrapBar(View bar, float radiusDp, float blurDp) {
+        if (bar == null) return null;
+        if (bar.getParent() instanceof LiquidGlass) return (LiquidGlass) bar.getParent();
+        android.view.ViewParent parent = bar.getParent();
+        if (!(parent instanceof android.view.ViewGroup)) return null;
+
+        android.view.ViewGroup group = (android.view.ViewGroup) parent;
+        int index = group.indexOfChild(bar);
+        android.view.ViewGroup.LayoutParams layoutParams = bar.getLayoutParams();
+
+        group.removeView(bar);
+        bar.setBackground(null);
+
+        LiquidGlass glass = new LiquidGlass(bar.getContext());
+        glass.setRadiusDp(radiusDp);
+        glass.setBlurDp(blurDp);
+        glass.addView(bar, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        if (layoutParams != null) {
+            group.addView(glass, index, layoutParams);
+        } else {
+            group.addView(glass, index);
+        }
+        return glass;
+    }
+
     /** 玻璃染色：上亮下略透 */
     public void setTint(int top, int bottom) {
         tintTop = top;
@@ -164,9 +243,9 @@ public class LiquidGlass extends FrameLayout {
                 node.setRenderEffect(android.graphics.RenderEffect
                         .createRuntimeShaderEffect(shader, "content"));
                 agslOk = true;
-                android.util.Log.i("mfit", "LiquidGlass AGSL ready");
+                Lg.i("mfit", "LiquidGlass AGSL ready");
             } catch (Throwable t) {
-                android.util.Log.i("mfit", "AGSL fail: " + t);
+                Lg.i("mfit", "AGSL fail: " + t);
                 agslOk = false;
             }
         }
@@ -187,13 +266,14 @@ public class LiquidGlass extends FrameLayout {
 
     @Override
     protected void dispatchDraw(Canvas canvas) {
-        drawGlass(canvas);
+        if (materialEnabled) drawGlass(canvas);
         super.dispatchDraw(canvas);
     }
 
     // ---------------- 背景抓取 ----------------
 
     private void tickCapture() {
+        if (!captureEnabled) return;
         if (!isShown() || getWidth() <= 0 || getHeight() <= 0) return;
         long now = SystemClock.uptimeMillis();
         if (now < freezeUntil) {
@@ -209,12 +289,14 @@ public class LiquidGlass extends FrameLayout {
             }
             return;
         }
-        if (now - lastCapture < CAPTURE_MIN_MS) return;
+        int minInterval = lastCaptureCostMs > 8 ? 50 : CAPTURE_MIN_MS;
+        if (now - lastCapture < minInterval) return;
         lastCapture = now;
         capture();
     }
 
     private void capture() {
+        long started = SystemClock.uptimeMillis();
         View root = getRootView();
         if (root == null) return;
         getLocationInWindow(loc);
@@ -241,8 +323,10 @@ public class LiquidGlass extends FrameLayout {
         }
         shotCanvas.restore();
 
-        if (Build.VERSION.SDK_INT >= 31) Blur31.blur(shot, blurDp * getResources().getDisplayMetrics().density);
-        else BoxBlur.blur(shot, 3);
+        if (Build.VERSION.SDK_INT >= 31) {
+            // shot 已按 CAPTURE_SCALE 缩小，模糊半径也要换算到位图坐标。
+            Blur31.blur(shot, blurDp * getResources().getDisplayMetrics().density * CAPTURE_SCALE);
+        } else BoxBlur.blur(shot, 3);
 
         long h = hash(shot);
         if (h != shownHash) {
@@ -253,19 +337,20 @@ public class LiquidGlass extends FrameLayout {
             recordNode();
             postInvalidateOnAnimation();
         }
+        lastCaptureCostMs = SystemClock.uptimeMillis() - started;
     }
 
     /** 把模糊后的背景喂给 RenderNode，交给 AGSL 在边缘做折射 */
     private void recordNode() {
         if (!agslOk || node == null || shot == null) return;
-        int w = getWidth(), h = getHeight();
-        if (w <= 0 || h <= 0) return;
-        // node 只渲半分辨率，绘制时放大 2 倍：背景本来就是糊的，但 GPU 采样量降到 1/4
-        int hw = Math.max(1, w / 2), hh = Math.max(1, h / 2);
+        if (shot == null || shot.isRecycled()) return;
+        int bw = shot.getWidth(), bh = shot.getHeight();
+        if (bw <= 0 || bh <= 0) return;
+        // 直接以低分辨率抓取图作为 shader 输入，绘制时由 Canvas 放大到 View 尺寸。
         try {
-            node.setPosition(0, 0, hw, hh);
-            Canvas rec = node.beginRecording(hw, hh);
-            rec.drawBitmap(shot, null, new RectF(0, 0, hw, hh), shotPaint);
+            node.setPosition(0, 0, bw, bh);
+            Canvas rec = node.beginRecording(bw, bh);
+            rec.drawBitmap(shot, 0, 0, shotPaint);
             node.endRecording();
         } catch (Throwable ignored) { }
     }
@@ -330,10 +415,10 @@ public class LiquidGlass extends FrameLayout {
         shTint = new LinearGradient(0, 0, 0, h, new int[]{tintTop, tintBottom},
                 new float[]{0f, 1f}, Shader.TileMode.CLAMP);
         shGloss = new LinearGradient(0, 0, w * 0.55f, h * 0.85f,
-                new int[]{0x7AFFFFFF, 0x1FFFFFFF, 0x00FFFFFF},
+                new int[]{0x59FFFFFF, 0x1AFFFFFF, 0x00FFFFFF},
                 new float[]{0f, 0.35f, 1f}, Shader.TileMode.CLAMP);
         shSheen = new LinearGradient(0, h * 0.05f, w, h * 0.55f,
-                new int[]{0x00FFFFFF, 0x26FFFFFF, 0x00FFFFFF},
+                new int[]{0x00FFFFFF, 0x1AFFFFFF, 0x00FFFFFF},
                 new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP);
         shThick = new LinearGradient(0, h * 0.62f, 0, h,
                 new int[]{0x00FFFFFF, 0x0A0B1E3A},
@@ -342,7 +427,7 @@ public class LiquidGlass extends FrameLayout {
                 new int[]{0x4DFFFFFF, 0x14FFFFFF, 0x00FFFFFF},
                 new float[]{0f, 0.55f, 1f}, Shader.TileMode.CLAMP);
         shInner = new LinearGradient(0, 0, 0, h,
-                new int[]{0x66FFFFFF, 0x22FFFFFF, 0x66FFFFFF},
+                new int[]{0x80FFFFFF, 0x26FFFFFF, 0x73FFFFFF},
                 new float[]{0f, 0.5f, 1f}, Shader.TileMode.CLAMP);
         shRim = new LinearGradient(0, 0, 0, h,
                 new int[]{0xFFFFFFFF, 0x99FFFFFF, 0x33FFFFFF},
@@ -388,18 +473,20 @@ public class LiquidGlass extends FrameLayout {
         // API 33+：背景交给 AGSL 做边缘折射，材质（染色/高光/边）再叠在上面
         if (agslOk && hasBg && shader != null && node != null && shot != null && ready) {
             float r = radiusPx > 0 ? Math.min(radiusPx, Math.min(w, h) / 2f) : 0;
-            int hw = Math.max(1, w / 2), hh = Math.max(1, h / 2);
-            shader.setFloatUniform("sz", (float) hw, (float) hh);
-            shader.setFloatUniform("radius", r / 2f);
-            shader.setFloatUniform("thick", Ui.dp(getContext(), 13) / 2f);
-            shader.setFloatUniform("strength", Ui.dp(getContext(), 4.4f) / 2f);
-            shader.setFloatUniform("disp", 0.07f);
+            float cs = CAPTURE_SCALE;
+            float sr = r * cs;
+            float lens = Ui.dp(getContext(), 24) * cs;
+            shader.setFloatUniform("size", shot.getWidth(), shot.getHeight());
+            shader.setFloatUniform("cornerRadii", sr, sr, sr, sr);
+            shader.setFloatUniform("refractionHeight", lens);
+            // 与上游一致传负值：边缘采样向玻璃内部弯折，而不是向外拉出背景。
+            shader.setFloatUniform("refractionAmount", -lens);
             canvas.save();
             Path cp = new Path();
             if (r > 0) cp.addRoundRect(new RectF(0, 0, w, h), r, r, Path.Direction.CW);
             else cp.addRect(0, 0, w, h, Path.Direction.CW);
             canvas.clipPath(cp);
-            canvas.scale(w / (float) hw, h / (float) hh);
+            canvas.scale(w / (float) shot.getWidth(), h / (float) shot.getHeight());
             canvas.drawRenderNode(node);
             canvas.restore();
         }
@@ -417,7 +504,7 @@ public class LiquidGlass extends FrameLayout {
         canvas.clipPath(clip);
 
         // 0) 兜底底色：抓不到背景时玻璃会变成全透明，底下的文字就直接透上来了
-        if (!hasBg) canvas.drawColor(0xF2F8FAFD);
+        if (!hasBg) canvas.drawColor(0xCCEEF5FA);
 
         // 1) 透过来的模糊背景（AGSL 路径下背景由 shader 提供，这里不再画）
         boolean agsl = agslOk && node != null;

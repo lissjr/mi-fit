@@ -14,7 +14,7 @@ public class TrackIdx {
 
     public static Map<Long, File2> scan(RootShell sh) {
         Map<Long, File2> out = new HashMap<Long, File2>();
-        String root = Server.trkPrivate(sh);        // 轨迹目录也现场找，别写死
+        String root = Server.trkPrivate(sh);          // 逐点文件目录也现场找，别写死
         if (root == null || root.length() == 0) return out;
         String r = sh.find("'" + root + "' -type f -name '*_record'");
         if (r == null) return out;

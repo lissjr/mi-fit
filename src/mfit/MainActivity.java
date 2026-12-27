@@ -20,6 +20,8 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.activity.ComponentActivity;
+
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -29,17 +31,19 @@ import java.util.Map;
 import java.util.Set;
 
 /** 主界面：与网页版一致的两列卡片列表 */
-public class MainActivity extends Activity {
+public class MainActivity extends ComponentActivity {
     private final List<Run> all = new ArrayList<Run>();
     private final List<Run> shown = new ArrayList<Run>();
     private final Set<Long> sel = new HashSet<Long>();
     private String filter = "running";
-    private int page = 60;
+    private int page = 30;
     private boolean selAllOn = false;
 
-    private TextView sub, selN, moreBtn, gEntBtn;
+    private OverviewHeaderState sub;
+    private TextView moreBtn, gEntBtn;
     private volatile String btName = null;
-    private LinearLayout tabsRow, grid;
+    private LinearLayout grid;
+    private ListHeaderState listHeaderState;
     private ScrollView scroll;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -47,79 +51,69 @@ public class MainActivity extends Activity {
     private FrameLayout content;
     private LinearLayout sportWrap, summaryBody;
     private FrameLayout listPage, floatWrap;
-    private LinearLayout floatBar;
-    private ToolIcon floatAll, garminBtn, exportIco;
-    private LiquidGlass floatGlass;
+    private SelectionBarState floatState;
     private FrameLayout tabWrap;
     private ScrollView summaryScroll;
     private HealthPage healthPage;
     private MePage mePage;
     private String tab = "sport";
+    private boolean tabAnimReady = false;
     private final TextView[] tabLabel = new TextView[3];
     private final TabIconView[] tabIcon = new TabIconView[3];
     private final LinearLayout[] tabItem = new LinearLayout[3];
+    private ComposeNavState navState;
     private Health health;
     private boolean warnedExpired;
     private long lastSync = 0;
     private boolean loading = false;
     private boolean forceFull = false;
+    private boolean forceRevision = false;
+    private boolean recentRevisionChecked = false;
+    private RootShell rootShell;      // 最近一次起的 root shell，诊断用
+    private String rootWhy;           // 读不到时的原因（给用户看的一句话）
     private volatile boolean garmBusy = false;
     private final Handler auto = new Handler(Looper.getMainLooper());
 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        navState = new ComposeNavState();
+        navState.setSelectListener(new NavSelectListener() {
+            @Override public void onSelect(String key) { switchTab(key); }
+        });
         Garm.migrate(this);          // 旧版明文令牌 → Keystore 密文
-        RootShell.cleanLeftovers(this);
+        if (android.os.Build.VERSION.SDK_INT >= 31
+                && checkSelfPermission("android.permission.BLUETOOTH_CONNECT")
+                != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.BLUETOOTH_CONNECT"}, 7);
+        }
         FrameLayout root = new FrameLayout(this);
         root.setBackground(Ui.backdrop(this));
 
         // ---- 一级顶栏（运动概览）----
         LinearLayout sumHead = new LinearLayout(this);
         sumHead.setOrientation(LinearLayout.VERTICAL);
-        sumHead.setBackground(Ui.glassBar(this, true));
-        LinearLayout sTop = new LinearLayout(this);
-        sTop.setOrientation(LinearLayout.HORIZONTAL);
-        sTop.setPadding(dp(16), dp(14), dp(16), dp(12));
-        LinearLayout sTl = new LinearLayout(this);
-        sTl.setOrientation(LinearLayout.VERTICAL);
-        sTl.addView(Ui.tv(this, "运动", 17, Ui.TXT, true));
-        sub = Ui.tv(this, "读取中…", 12, Ui.SUB, false);
-        sub.setPadding(0, dp(3), 0, 0);
-        sTl.addView(sub);
-        sTop.addView(sTl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        sumHead.addView(sTop);
-        sumHead.addView(Ui.divider(this));
+        sub = new OverviewHeaderState("运动", "读取中…");
+        sumHead.addView(SportCompose.overviewHeaderView(this, sub),
+                new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // ---- 二级顶栏（全部记录）----
         LinearLayout head = new LinearLayout(this);
         head.setOrientation(LinearLayout.VERTICAL);
-        head.setBackground(Ui.glassBar(this, true));
-        LinearLayout top = new LinearLayout(this);
-        top.setOrientation(LinearLayout.HORIZONTAL);
-        top.setGravity(Gravity.CENTER_VERTICAL);
-        top.setPadding(dp(8), dp(10), dp(16), dp(10));
-        TextView back = Ui.tv(this, "\u2039", 22, Ui.PRIMARY, true);
-        back.setGravity(Gravity.CENTER);
-        back.setPadding(dp(10), 0, dp(14), 0);
-        back.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { closeList(); }
-        });
-        top.addView(back);
-        LinearLayout tl = new LinearLayout(this);
-        tl.setOrientation(LinearLayout.VERTICAL);
-        tl.addView(Ui.tv(this, "全部记录", 16, Ui.TXT, true));
-        top.addView(tl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        head.addView(top);
+        listHeaderState = new ListHeaderState("全部记录", filter,
+                new java.util.ArrayList<FilterTab>());
+        head.addView(SportCompose.listHeaderView(this, listHeaderState, new ListHeaderActions() {
+            @Override public void back() { closeList(); }
 
-        HorizontalScrollView hs = new HorizontalScrollView(this);
-        hs.setHorizontalScrollBarEnabled(false);
-        tabsRow = new LinearLayout(this);
-        tabsRow.setOrientation(LinearLayout.HORIZONTAL);
-        tabsRow.setPadding(dp(16), 0, dp(16), dp(10));
-        hs.addView(tabsRow);
-        head.addView(hs);
-        head.addView(Ui.divider(this));
+            @Override public void select(String key) {
+                filter = key;
+                page = 30;
+                renderTabs();
+                renderGrid();
+            }
+        }));
 
         // ---- 一级：最新记录 + 统计 + 训练状态 ----
         LinearLayout sumWrap = new LinearLayout(this);
@@ -152,32 +146,37 @@ public class MainActivity extends Activity {
             }
         });
 
-        // ---- 选中后悬浮的竖向图标操作条（贴右边，只有图标） ----
-        floatBar = new LinearLayout(this);
-        floatBar.setOrientation(LinearLayout.VERTICAL);
-        floatBar.setGravity(Gravity.CENTER_HORIZONTAL);
-        floatBar.setPadding(dp(5), dp(6), dp(5), dp(6));
+        // ---- 选中后悬浮的竖向图标操作条：Compose 玻璃组件，业务回调仍走 Java ----
+        floatState = new SelectionBarState();
+        SelectionBarActions floatActions = new SelectionBarActions() {
+            @Override public void onSelectAll() {
+                boolean allOn = selAllOn && !sel.isEmpty();
+                sel.clear();
+                selAllOn = !allOn;
+                if (selAllOn) for (Run r : shown) sel.add(r.start);
+                renderGrid();
+            }
 
-        selN = Ui.tv(this, "0", 12, Ui.ORANGE, true);
-        selN.setVisibility(View.GONE);
-        floatAll = new ToolIcon(this, ToolIcon.SELECT, "全选");
-        garminBtn = new ToolIcon(this, ToolIcon.UPLOAD, "上传");
-        exportIco = new ToolIcon(this, ToolIcon.EXPORT, "下载");
-        addIcon(floatAll);
-        addIcon(garminBtn);
-        addIcon(exportIco);
+            @Override public void onUpload() {
+                if (Garm.hasToken(MainActivity.this) || Garm.canAutoLogin(MainActivity.this)) {
+                    batchUpload();
+                } else {
+                    GarmUi.menu(MainActivity.this, new Runnable() {
+                        public void run() { refreshGarmin(); }
+                    });
+                }
+            }
 
-        floatGlass = new LiquidGlass(this);
-        floatGlass.setRadiusDp(30);
-        floatGlass.setBlurDp(9);
-        floatGlass.setElevation(0);
-        floatGlass.addView(floatBar, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            @Override public void onExport() {
+                batchExport();
+            }
+        };
 
         floatWrap = new FrameLayout(this);
         floatWrap.setPadding(dp(12), dp(12), dp(12), dp(12));
-        floatWrap.addView(floatGlass, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        floatWrap.addView(SelectionBarCompose.createView(this, floatState, floatActions),
+                new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         floatWrap.setClipChildren(false);
         floatWrap.setVisibility(View.GONE);
         FrameLayout.LayoutParams fwlp = new FrameLayout.LayoutParams(
@@ -215,7 +214,10 @@ public class MainActivity extends Activity {
         content.addView(listPage, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         ((PullRoot) content).setAction("正在同步最新数据…", new Runnable() {
-            public void run() { load(); }
+            public void run() {
+                forceRevision = true;
+                load();
+            }
         });
         ((PullRoot) content).lift();
         // 底栏是浮在内容上的，内容铺满整屏，滚到底时进到玻璃后面
@@ -229,30 +231,18 @@ public class MainActivity extends Activity {
         tlp.setMargins(0, 0, 0, dp(18));
         root.addView(buildTabs(), tlp);
 
-        setContentView(root);
+        GlassNav.install(this, root, navState);
         Edge.setup(this, root, sumHead, tabWrap, head);
-        floatAll.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) {
-                // 已全选就清空，否则把当前分类下的全部选中
-                boolean allOn = selAllOn && !sel.isEmpty();
-                sel.clear();
-                selAllOn = !allOn;
-                if (selAllOn) for (Run r : shown) sel.add(r.start);
-                renderGrid();
-            }
-        });
-        garminBtn.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) {
-                if (Garm.hasToken(MainActivity.this) || Garm.canAutoLogin(MainActivity.this)) batchUpload();
-                else GarmUi.menu(MainActivity.this, new Runnable() { public void run() { refreshGarmin(); } });
-            }
-        });
-        exportIco.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { batchExport(); }
-        });
-
+        Edge.applyColumnWidth(this, content, tabWrap);
 
         load();
+    }
+
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        Edge.applyColumnWidth(this, content, tabWrap);
+        if (content != null) content.requestApplyInsets();
     }
 
     /** 全量同步：忽略缓存，重读整库 + 重扫轨迹 */
@@ -267,12 +257,6 @@ public class MainActivity extends Activity {
     }
 
     private int dp(float v) { return Ui.dp(this, v); }
-
-    private void addIcon(View v) {
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(54), dp(54));
-        lp.topMargin = dp(2);
-        floatBar.addView(v, lp);
-    }
 
     // ---------------- 三页切换 ----------------
     private View buildTabs() {
@@ -322,6 +306,8 @@ public class MainActivity extends Activity {
         }
         wrap.addView(barGlass, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        // 真实底栏已交给 Compose + AndroidLiquidGlass；旧 View 仅保留为 insets/宽度锚点。
+        barGlass.setVisibility(View.GONE);
 
         // 让健康/我的两页内容避开状态栏（它们的顶部没有玻璃顶栏）
         content.post(new Runnable() {
@@ -337,6 +323,7 @@ public class MainActivity extends Activity {
                 healthPage.setPadding(0, top, 0, 0);
                 mePage.setPadding(0, top, 0, 0);
                 mePage.refreshStats(all.size(), totalKm(), countDevices(), syncLabel());
+                tabAnimReady = true;
             }
         });
         switchTab("sport");
@@ -355,6 +342,11 @@ public class MainActivity extends Activity {
         boolean listShown = listPage != null && listPage.getVisibility() == View.VISIBLE;
         pr.setPage("sport".equals(k) ? (listShown ? scroll : summaryScroll)
                 : ("health".equals(k) ? healthPage : mePage));
+        View enter;
+        if ("sport".equals(k)) enter = listShown ? listPage : sportWrap;
+        else if ("health".equals(k)) enter = healthPage;
+        else enter = mePage;
+        if (tabAnimReady) playPageEnter(enter);
         String[] keys = {"health", "sport", "me"};
         for (int i = 0; i < keys.length; i++) {
             boolean on = keys[i].equals(k);
@@ -363,12 +355,37 @@ public class MainActivity extends Activity {
             if (tabIcon[i] != null) tabIcon[i].setActive(on);
             if (tabItem[i] != null) {
                 tabItem[i].setBackground(on ? Ui.round(this, 0x2EFF7A2F, 0x5CFFFFFF, 22) : null);
+                if (on && tabAnimReady) {
+                    final View item = tabItem[i];
+                    item.animate().cancel();
+                    item.setScaleX(0.9f);
+                    item.setScaleY(0.9f);
+                    item.animate().scaleX(1f).scaleY(1f)
+                            .setDuration(300)
+                            .setInterpolator(new android.view.animation.OvershootInterpolator(0.55f))
+                            .start();
+                }
             }
+        }
+        if (navState != null) {
+            navState.setSelected(k);
+            navState.setVisible(!listShown);
         }
         if ("me".equals(k)) {
             mePage.refreshAccount();
             mePage.refreshStats(all.size(), totalKm(), countDevices(), syncLabel());
         }
+    }
+
+    private void playPageEnter(View v) {
+        if (v == null) return;
+        v.animate().cancel();
+        v.setAlpha(0f);
+        v.setTranslationY(dp(10));
+        v.animate().alpha(1f).translationY(0f)
+                .setDuration(270)
+                .setInterpolator(new android.view.animation.PathInterpolator(0.22f, 0.61f, 0.36f, 1f))
+                .start();
     }
 
     private String syncLabel() {
@@ -399,14 +416,14 @@ public class MainActivity extends Activity {
             if (h.weightTs <= done0) return;
             Garm.Result r = Garm.pushWeight(this, h.weightTs, h.kg,
                     h.bodyFat, h.muscle, h.bmr, h.bmiVal);
-            android.util.Log.i("mfit", "autoWeight kg=" + h.kg + " bmi=" + h.bmiVal
+            Lg.i("mfit", "autoWeight kg=" + h.kg + " bmi=" + h.bmiVal
                     + " code=" + r.code);
             if (r.ok) {
                 getSharedPreferences("mfit", MODE_PRIVATE).edit()
                         .putLong("weightSyncedTs", h.weightTs).apply();
             }
         } catch (Exception e) {
-            android.util.Log.w("mfit", "autoWeight fail " + e.getMessage());
+            Lg.w("mfit", "autoWeight fail " + e.getMessage());
         }
     }
 
@@ -445,7 +462,8 @@ public class MainActivity extends Activity {
                                 ? "佳明登录已失效，去「我的 → 账号管理」重新登录一次"
                                 : ("同步失败 " + r.code));
                 } catch (Exception e) {
-                    tmp = "同步失败：" + e.getMessage();
+                    Lg.i("mfit", "garm weight sync fail " + e);
+                    tmp = "同步失败：" + Say.human(e, "佳明那边没接住，等会儿再试");
                 }
                 final String msg = tmp;
                 final boolean fok = ok;
@@ -469,22 +487,60 @@ public class MainActivity extends Activity {
 
     private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_SHORT).show(); }
 
+    // ---------------- 小米登录 ----------------
+    /** 自动拉数据时只主动弹一次登录页，免得自动同步反复盖页面 */
+    private boolean loginAsked = false;
+
+    private void showLoginAuto(final String note) {
+        if (loginAsked) return;
+        loginAsked = true;
+        showLogin(note);
+    }
+
+    private void showLogin(final String note) {
+        showLogin(note, false);
+    }
+
+    private void showLogin(final String note, final boolean freshAccount) {
+        startWebLogin(freshAccount, note);
+    }
+
+    /** 我的页里「重新授权 / 切换账号」用：不能复用旧网页 SSO Cookie */
+    public void relogin() { showLogin(null, true); }
+
+    /** 直接打开账号密码输入页；扫码入口在登录页内 */
+    private void startWebLogin(boolean freshAccount, String hint) {
+        android.content.Intent it = new android.content.Intent(this, LoginActivity.class);
+        it.putExtra(LoginActivity.EXTRA_FRESH_LOGIN, freshAccount);
+        if (hint != null && hint.trim().length() > 0) {
+            it.putExtra(LoginActivity.EXTRA_LOGIN_HINT, hint);
+        }
+        startActivityForResult(it, REQ_LOGIN);
+    }
+
+    protected void onActivityResult(int req, int res, android.content.Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req == REQ_LOGIN && res == RESULT_OK) {
+            toast("登录成功");
+            loading = false;
+            load();
+        } else if (req == REQ_ZONES && res == RESULT_OK) {
+            renderSummary();
+        }
+    }
+
+    public void onRequestPermissionsResult(int req, String[] perms, int[] grants) {
+        super.onRequestPermissionsResult(req, perms, grants);
+        if (req == 7) recreate();
+    }
+
+    private static final int REQ_LOGIN = 100;
+    private static final int REQ_ZONES = 101;
+
     private java.util.List<Run> picked() {
         java.util.List<Run> out = new ArrayList<Run>();
         for (Run r : all) if (sel.contains(r.start)) out.add(r);
         return out;
-    }
-
-    private Track trackOf(RootShell sh, Run r) {
-        if (sh == null || r.recPath == null) return null;
-        try {
-            byte[] rec = sh.cat(r.recPath);
-            byte[] gps = r.gpsPath != null ? sh.cat(r.gpsPath) : null;
-            Track t = Track.analyze(rec, gps);
-            return (t != null && t.selfTest) ? t : null;
-        } catch (Exception e) {
-            return null;
-        }
     }
 
     private void batchExport() {
@@ -494,24 +550,30 @@ public class MainActivity extends Activity {
         new Thread(new Runnable() {
             public void run() {
                 RootShell sh = new RootShell();
-                int ok = 0, bad = 0;
+                int ok = 0, bad = 0, bare = 0;
                 try { sh.start(MainActivity.this); } catch (Exception ignored) { }
                 Weight wt = Weight.cached(MainActivity.this, sh);
+                final int[] hrz = HrZones.bounds(MainActivity.this);
+                final int[] paceZ = HrZones.pace(MainActivity.this);
                 for (Run r : list) {
                     try {
-                        Track t = r.hasTrack() ? trackOf(sh, r) : null;
+                        Track t = Tracks.load(MainActivity.this, sh, r);
+                        if (t == null) bare++;
                         double[] ki = wt.at(r.start);
-                        byte[] fit = Fit.build(r, t, ki != null ? ki[0] : 0);
+                        byte[] fit = Fit.build(r, t, ki != null ? ki[0] : 0, hrz, paceZ,
+                                HrZones.fitMaxHr(MainActivity.this, hrz),
+                                HrZones.effectiveRhr(MainActivity.this));
                         FitStore.save(MainActivity.this, fit, Fit.fileName(r));
                         ok++;
                     } catch (Exception e) {
                         bad++;
                     }
                 }
-                final int fok = ok, fbad = bad;
+                final int fok = ok, fbad = bad, fbare = bare;
                 runOnUiThread(new Runnable() {
                     public void run() {
                         toast("导出完成：成功 " + fok + " 场"
+                                + (fbare > 0 ? "，" + fbare + " 场无逐点（仅汇总，无地图/计圈）" : "")
                                 + (fbad > 0 ? "，失败 " + fbad + " 场" : "")
                                 + "，文件在 Download/");
                     }
@@ -525,31 +587,38 @@ public class MainActivity extends Activity {
         if (list.isEmpty()) { toast("先勾选要上传的场次"); return; }
         if (!Garm.hasToken(this) && !Garm.canAutoLogin(this)) { toast("先在任意一场的详情页点「登录佳明」，登录后即可批量上传"); return; }
         toast("开始上传 " + list.size() + " 场…");
-        android.util.Log.i("mfit", "batch upload start n=" + list.size());
+        Lg.i("mfit", "batch upload start n=" + list.size());
         new Thread(new Runnable() {
             public void run() {
                 RootShell sh = new RootShell();
-                int ok = 0, bad = 0, dup = 0;
+                int ok = 0, bad = 0, dup = 0, bare = 0;
                 try { sh.start(MainActivity.this); } catch (Exception ignored) { }
                 Weight wt = Weight.cached(MainActivity.this, sh);
+                final int[] hrz = HrZones.bounds(MainActivity.this);
+                final int[] paceZ = HrZones.pace(MainActivity.this);
                 for (Run r : list) {
                     try {
-                        Track t = r.hasTrack() ? trackOf(sh, r) : null;
+                        Track t = Tracks.load(MainActivity.this, sh, r);
+                        if (t == null) bare++;
                         double[] ki = wt.at(r.start);
-                        byte[] fit = Fit.build(r, t, ki != null ? ki[0] : 0);
+                        byte[] fit = Fit.build(r, t, ki != null ? ki[0] : 0, hrz, paceZ,
+                                HrZones.fitMaxHr(MainActivity.this, hrz),
+                                HrZones.effectiveRhr(MainActivity.this));
                         Garm.Result res = Garm.upload(MainActivity.this, fit, Garm.uploadName(r));
-                        android.util.Log.i("mfit", "batch item " + r.start + " code=" + res.code
-                                + " ok=" + res.ok + " dup=" + res.duplicate);
+                        Lg.i("mfit", "batch item " + r.start + " code=" + res.code
+                                + " ok=" + res.ok + " dup=" + res.duplicate
+                                + " track=" + (t != null));
                         if (res.ok) { ok++; if (res.duplicate) dup++; } else bad++;
                     } catch (Exception e) {
                         bad++;
                     }
                 }
-                final int fok = ok, fbad = bad, fdup = dup;
+                final int fok = ok, fbad = bad, fdup = dup, fbare = bare;
                 runOnUiThread(new Runnable() {
                     public void run() {
                         toast("上传完成：成功 " + fok + " 场"
                                 + (fdup > 0 ? "（其中 " + fdup + " 场早就传过）" : "")
+                                + (fbare > 0 ? "，" + fbare + " 场无逐点（佳明无地图/计圈）" : "")
                                 + (fbad > 0 ? "，失败 " + fbad + " 场" : ""));
                     }
                 });
@@ -571,7 +640,7 @@ public class MainActivity extends Activity {
             long base0 = list.size() >= 2 ? list.get(1).start : newest;
             getSharedPreferences("mfit", MODE_PRIVATE).edit()
                     .putLong("garmSid", base0).apply();
-            android.util.Log.i("mfit", "garmAuto baseline=" + base0 + " newest=" + newest);
+            Lg.i("mfit", "garmAuto baseline=" + base0 + " newest=" + newest);
             return;
         }
         if (newest <= lastSid || garmBusy) return;
@@ -584,7 +653,7 @@ public class MainActivity extends Activity {
         if (todo.isEmpty()) return;
         Collections.reverse(todo);                          // 从旧到新：中途失败不会漏掉更早的
         garmBusy = true;
-        android.util.Log.i("mfit", "garmAuto start n=" + todo.size());
+        Lg.i("mfit", "garmAuto start n=" + todo.size());
         new Thread(new Runnable() {
             public void run() {
                 int ok = 0, bad = 0;
@@ -592,15 +661,27 @@ public class MainActivity extends Activity {
                 boolean ready = false;
                 try { ready = sh.start(MainActivity.this); } catch (Exception ignored) { }
                 Weight wt = ready ? Weight.cached(MainActivity.this, sh) : null;
+                final int[] hrz = HrZones.bounds(MainActivity.this);
+                final int[] paceZ = HrZones.pace(MainActivity.this);
                 long progressed = lastSid;
                 for (Run r : todo) {
                     try {
-                        Track t = (ready && r.hasTrack()) ? trackOf(sh, r) : null;
+                        Track t = Tracks.load(MainActivity.this, sh, r);
+                        if (t == null && Tracks.pendingCloud(MainActivity.this, r)) {
+                            // 云端逐点还没预取下来：先不传只有汇总的 FIT，佳明水位也不推进，
+                            // 触发预取，等轨迹/计圈齐全后下一轮（下次同步或打开 App）补传。
+                            Lg.i("mfit", "garmAuto wait track, hold watermark at " + r.start);
+                            TrackPrefetch.start(MainActivity.this);
+                            break;
+                        }
                         double[] ki = wt != null ? wt.at(r.start) : null;
-                        byte[] fit = Fit.build(r, t, ki != null ? ki[0] : 0);
+                        byte[] fit = Fit.build(r, t, ki != null ? ki[0] : 0, hrz, paceZ,
+                                HrZones.fitMaxHr(MainActivity.this, hrz),
+                                HrZones.effectiveRhr(MainActivity.this));
                         Garm.Result res = Garm.upload(MainActivity.this, fit, Garm.uploadName(r));
-                        android.util.Log.i("mfit", "garmAuto item " + r.start + " code=" + res.code
-                                + " ok=" + res.ok + " dup=" + res.duplicate);
+                        Lg.i("mfit", "garmAuto item " + r.start + " code=" + res.code
+                                + " ok=" + res.ok + " dup=" + res.duplicate
+                                + " track=" + (t != null));
                         if (res.ok) {
                             ok++;
                             progressed = Math.max(progressed, r.start);
@@ -613,7 +694,7 @@ public class MainActivity extends Activity {
                         }
                     } catch (Exception e) {
                         bad++;
-                        android.util.Log.w("mfit", "garmAuto item fail " + e.getMessage());
+                        Lg.w("mfit", "garmAuto item fail " + e.getMessage());
                     }
                 }
                 try { sh.stop(); } catch (Exception ignored) { }
@@ -672,196 +753,519 @@ public class MainActivity extends Activity {
                         });
                     }
                 }
-                final RootShell sh = new RootShell();
-                if (!sh.start(MainActivity.this)) {
-                    loading = false;
-                    ui.post(new Runnable() {
-                        public void run() {
-                            sub.setText(Server.why(sh));
-                        }
-                    });
+                // 数据接入模式：root 直连 / 云端接入 / 混合
+                final int mode = Mode.get(MainActivity.this);
+                RootShell rsh = new RootShell();
+                boolean rootOk = false;
+                try {
+                    rootOk = rsh.start(MainActivity.this);
+                    if (rootOk) rootOk = !Server.dbPrivate(rsh).isEmpty();   // 库路径现场找，找不到别硬读
+                } catch (Throwable ignored) { }
+                rootShell = rsh;
+                rootWhy = rootOk ? null : Server.why(rsh);
+                Lg.i("mfit", "mode=" + Mode.name(mode) + " shell=" + rsh.ready()
+                        + " dbok=" + rootOk + " why=" + rootWhy + " db=" + Server.dbPrivate(rsh));
+                if (mode == Mode.ROOT) {
+                    if (!rootOk) { noRoot(); return; }
+                    loadLocal(rsh, seed, false);
                     return;
                 }
-                long t0 = System.currentTimeMillis();
-                // 手表型号：本地库没有设备型号字段，从系统蓝牙配对表里取（只取一次，结果落盘复用）
-                if (btName == null) btName = getSharedPreferences("mfit", MODE_PRIVATE).getString("btName", null);
-                if (btName != null && mePage != null) mePage.setDeviceName(btName);
-                if (btName == null) {
-                    try {
-                        String dump = sh.raw("/system/bin/dumpsys bluetooth_manager | /system/bin/grep -E '0x001F00|Watch|Band'");
-                        for (String ln : dump.split("\n")) {
-                            if (ln.contains("耳机") || ln.contains("Headset") || ln.contains("AirDots")
-                                    || ln.contains("Redmi Buds")) continue;
-                            int p = ln.lastIndexOf("] ");
-                            if (p <= 0) continue;
-                            String nm = ln.substring(p + 2).trim();
-                            if (nm.length() == 0) continue;
-                            btName = nm;
-                            getSharedPreferences("mfit", MODE_PRIVATE).edit()
-                                    .putString("btName", nm).apply();
-                            ui.post(new Runnable() {
-                                public void run() { mePage.setDeviceName(btName); }
-                            });
-                            break;
-                        }
-                    } catch (Exception ignored) { }
+                if (mode == Mode.CLOUD) {
+                    loadCloud(seed, false);
+                    return;
                 }
-                try {
-                    long tb0 = System.currentTimeMillis();
-                    String dbPath = Server.dbPrivate(sh);
-                    if (dbPath.length() == 0 || sh.size(dbPath) <= 0)
-                        throw new Exception(Server.why(sh));
-                    Db db = new Db(sh, dbPath);
-                    db.open();
-                    long tb1 = System.currentTimeMillis();
-
-                    // 先看今天有没有新记录：只读表尾几行，很快
-                    long newest = 0;
-                    for (Map<String, Object> row : db.readTail("sport_report", 8)) {
-                        Object del = row.get("isDeleted");
-                        if (del instanceof Long && ((Long) del).longValue() == 1) continue;
-                        Object v = row.get("value");
-                        if (!(v instanceof String)) continue;
-                        try {
-                            long st = new org.json.JSONObject((String) v).optLong("start_time", 0);
-                            newest = Math.max(newest, st);
-                        } catch (Exception ignored) { }
-                    }
-                    long cachedNewest = seed.isEmpty() ? 0 : seed.get(0).start;
-                    final List<Run> base = new ArrayList<Run>(seed);
-                    final boolean force = forceFull;
-                    final boolean full = force || base.isEmpty() || newest > cachedNewest;
-                    forceFull = false;
-                    android.util.Log.i("mfit", "stage db=" + (tb1 - tb0) + "ms tail="
-                            + (System.currentTimeMillis() - tb1) + "ms full=" + full);
-
-                    if (full) {
-                        long f0 = System.currentTimeMillis();
-                        // 有新场次时只读表尾几百行，跟缓存合并；只有用户点「同步全量数据」或首次才整表读
-                        boolean inc = !force && !base.isEmpty() && newest > 0;
-                        List<Map<String, Object>> rows = inc
-                                ? db.readTail("sport_report", 300)
-                                : db.readTableObjects("sport_report");
-                        long f1 = System.currentTimeMillis();
-                        Map<Long, TrackIdx.File2> idx = TrackIdx.scan(sh);
-                        long f2 = System.currentTimeMillis();
-                        final List<Run> list = new ArrayList<Run>();
-                        long oldestRead = Long.MAX_VALUE;
-                        for (Map<String, Object> row : rows) {
-                            Object del = row.get("isDeleted");
-                            if (del instanceof Long && ((Long) del).longValue() == 1) continue;
-                            Run r = Run.from(row);
-                            if (r == null) continue;
-                            oldestRead = Math.min(oldestRead, r.start);
-                            if (inc && r.start <= cachedNewest) continue;
-                            TrackIdx.File2 f = TrackIdx.match(idx, r.start);
-                            if (f != null) {
-                                r.trackTs = f.ts;
-                                r.trackProto = f.proto;
-                                r.recPath = f.recordPath;
-                                r.gpsPath = f.gpsPath;
-                            }
-                            list.add(r);
-                        }
-                        // 增量读到的还不够老，说明新记录比 300 行更多，回退整表
-                        if (inc && rows.size() >= 300 && oldestRead > cachedNewest) {
-                            list.clear();
-                            for (Map<String, Object> row : db.readTableObjects("sport_report")) {
-                                Object del = row.get("isDeleted");
-                                if (del instanceof Long && ((Long) del).longValue() == 1) continue;
-                                Run r = Run.from(row);
-                                if (r == null) continue;
-                                TrackIdx.File2 f = TrackIdx.match(idx, r.start);
-                                if (f != null) {
-                                    r.trackTs = f.ts;
-                                    r.trackProto = f.proto;
-                                    r.recPath = f.recordPath;
-                                    r.gpsPath = f.gpsPath;
-                                }
-                                list.add(r);
-                            }
-                        } else if (inc) {
-                            list.addAll(base);     // 缓存里的旧记录原样保留
-                        }
-                        Collections.sort(list, new Comparator<Run>() {
-                            public int compare(Run a, Run c) { return Long.compare(c.start, a.start); }
-                        });
-                        long f3 = System.currentTimeMillis();
-                        android.util.Log.i("mfit", "full rows=" + rows.size() + " read=" + (f1 - f0)
-                                + "ms scan=" + (f2 - f1) + "ms build=" + (f3 - f2) + "ms");
-                        final long ms = System.currentTimeMillis() - t0;
-                        Cache.writeRuns(MainActivity.this, list, ms);
-                        ui.post(new Runnable() {
-                            public void run() {
-                                all.clear();
-                                all.addAll(list);
-                                sub.setText(all.size() + " 场 · "
-                                        + String.format("%.2f", totalKm()) + " km · 最后同步 "
-                                        + MainActivity.this.clockText());
-                                renderTabs();
-                                renderGrid();
-                                mePage.refreshStats(all.size(), totalKm(), countDevices(), syncLabel());
-                            }
-                        });
-                        autoUploadGarmin(list);
-                    } else {
-                        autoUploadGarmin(base);
-                    }
-
-                    // 生理数据（心率/睡眠/血氧/体重/摄氧量/负荷）
-                    long th0 = System.currentTimeMillis();
-                    final Health h = Health.load(db);
-                    long th1 = System.currentTimeMillis();
-                    health = h;
-                    Cache.writeHealth(MainActivity.this, h);
-                    long th2 = System.currentTimeMillis();
-                    autoSyncWeight(h);
-                    android.util.Log.i("mfit", "health hr=" + h.hr.size() + " spo2=" + h.spo2.size()
-                            + " steps=" + h.steps + " sleep=" + h.hasSleep + " kg=" + h.kg
-                            + " vo2=" + h.vo2max + " load=" + h.loadWeek + " err=" + h.err
-                            + " | load=" + (th1 - th0) + "ms cache=" + (th2 - th1) + "ms"
-                            + " total=" + (th2 - t0) + "ms dd=" + db.ioCount);
-                    ui.post(new Runnable() {
-                        public void run() {
-                            String t = MainActivity.this.clockText();
-                            healthPage.render(h, full ? ("最后同步 " + t) : (t + " · 已是最新"));
-                            ((PullRoot) content).stop();
-                            if (!full) {
-                                sub.setText(all.size() + " 场 · " + String.format("%.2f", totalKm())
-                                        + " km · 最后同步 " + MainActivity.this.clockText());
-                            }
-                            if ("sport".equals(tab)) {
-                                renderSummary();
-                                if (listPage.getVisibility() == View.VISIBLE) renderGrid();
-                            }
-                            mePage.refreshStats(all.size(), totalKm(), countDevices(), syncLabel());
-                        }
-                    });
-                } catch (final Exception e) {
-                    // 技术细节只进 logcat：库路径、dd 原文、SELinux 上下文一律不上界面
-                    String dbg;
-                    try {
-                        dbg = sh.ready()
-                                ? ("db=" + Server.dbPrivate(sh) + " | "
-                                + sh.raw("echo id=$(id); echo se=$(cat /proc/self/attr/current); ls -l " + Server.DB_DIR + "/ 2>&1"))
-                                : "(shell 未就绪)";
-                    } catch (Throwable ignored) {
-                        dbg = "(诊断也失败了)";
-                    }
-                    android.util.Log.i("mfit", "local fail: " + e + " | " + dbg.replace('\n', ' '));
-                    final String why = Server.why(sh);
-                    ui.post(new Runnable() {
-                        public void run() { sub.setText(why); }
-                    });
-                } finally {
-                    loading = false;
+                if (mode == Mode.MIX) {
+                    if (rootOk) { loadLocal(rsh, seed, true); return; }   // 本地为主，云端补历史
+                    loadCloud(seed, false);
+                    return;
                 }
+                if (rootOk) {
+                    loadLocal(rsh, seed, false);
+                    return;
+                }
+                loadCloud(seed, false);
             }
         }).start();
     }
 
+    /** 选了 root 直连但这台机器读不到：没有 root 授权 / 库还不存在 */
+    private void noRoot() {
+        finishLoad();
+        ui.post(new Runnable() {
+            public void run() {
+                ((PullRoot) content).stop();
+                String why = rootWhy == null ? "读不到小米运动健康的数据" : rootWhy;
+                sub.setText(why + "\n切到「云端接入」也能用，不需要 root");
+                Toast.makeText(MainActivity.this, why, Toast.LENGTH_LONG).show();
+                if (mePage != null) mePage.setSourceMode(Mode.ROOT, true);
+            }
+        });
+    }
+
+    /** 切模式：重读数据，不用重启 App */
+    public void switchMode(int m) {
+        if (Mode.get(this) == m) return;
+        Mode.set(this, m);
+        if (m == Mode.CLOUD) loginAsked = false; // 用户主动切到云端：该弹一次登录
+        if (mePage != null) mePage.setSourceMode(m, true);
+        // 本地缓存不动：云端读到的东西要留给下次打开用，切模式不能把它清掉
+        all.clear();
+        health = null;
+        sub.setText("切到「" + Mode.name(m) + "」，正在重读…");
+        if (loading) {
+            // 正在读的时候切：这一轮读完后自动再按新模式读一遍
+            reloadQueued = true;
+        } else {
+            load();
+        }
+    }
+
+    private boolean reloadQueued;
+
+    /** 一轮读取结束：如果这期间用户切了模式，立刻按新模式再读 */
+    private void finishLoad() {
+        loading = false;
+        if (reloadQueued) {
+            reloadQueued = false;
+            load();
+        }
+    }
+
+    /** 云端接入：登录态 + 云端数据，读到的都落盘缓存 */
+    private void loadCloud(final List<Run> seedIn, final boolean mix) {
+        final int mode = Mode.get(this);
+        ui.post(new Runnable() {
+            public void run() {
+                if (mePage != null) mePage.setSourceMode(mix ? Mode.MIX : Mode.CLOUD, false);
+            }
+        });
+        final Cloud cl = CloudStore.has(MainActivity.this)
+                ? CloudStore.load(MainActivity.this) : null;
+        if (cl == null) {
+            finishLoad();
+            ui.post(new Runnable() {
+                public void run() {
+                    ((PullRoot) content).stop();
+                    sub.setText("云端接入：还没登录小米账号（到「我的」点登录）");
+                    showLoginAuto(null);
+                }
+            });
+            return;
+        }
+        // 15 分钟内读过的直接用手里的缓存，打开 App 不再等云端
+        long fresh = System.currentTimeMillis() - Mode.lastCloud(MainActivity.this);
+        boolean cached = !seedIn.isEmpty() && health != null;
+        if (!forceFull && cached && fresh < 15L * 60L * 1000L) {
+            finishLoad();
+            ui.post(new Runnable() {
+                public void run() {
+                    ((PullRoot) content).stop();
+                    sub.setText(all.size() + " 场 · " + String.format("%.2f", totalKm())
+                            + " km · 数据到 " + dataClock(health != null ? health.lastTs
+                                    : (all.isEmpty() ? 0 : all.get(0).end))
+                            + " · 本地缓存");
+                    mePage.refreshStats(all.size(), totalKm(), countDevices(), syncLabel());
+                }
+            });
+            return;
+        }
+        long t0 = System.currentTimeMillis();
+        try {
+            final CloudDb cdb = new CloudDb(cl);
+            final java.util.List<Run> list = new java.util.ArrayList<Run>();
+            for (java.util.Map<String, Object> row : cdb.readTableObjects("sport_report")) {
+                Run r = Run.from(row);
+                if (r != null) list.add(r);
+            }
+            Collections.sort(list, new Comparator<Run>() {
+                public int compare(Run a, Run c) { return Long.compare(c.start, a.start); }
+            });
+            long t1 = System.currentTimeMillis();
+            final Health h = Health.load(cdb);
+            long t2 = System.currentTimeMillis();
+            health = h;
+            Cache.writeRuns(MainActivity.this, list, t1 - t0);
+            Cache.writeHealth(MainActivity.this, h);
+            Mode.markCloud(MainActivity.this);
+            autoSyncWeight(h);
+            TrackPrefetch.start(MainActivity.this);
+            Lg.i("mfit", "cloud runs=" + list.size() + " sleep=" + h.hasSleep
+                    + " hr=" + h.hr.size() + " steps=" + h.steps + " err=" + h.err
+                    + " | runs=" + (t1 - t0) + "ms health=" + (t2 - t1) + "ms");
+            ui.post(new Runnable() {
+                public void run() {
+                    all.clear();
+                    all.addAll(list);
+                    sub.setText(all.size() + " 场 · " + String.format("%.2f", totalKm())
+                            + " km · 数据到 " + dataClock(h.lastTs));
+                    ((PullRoot) content).stop();
+                    renderTabs();
+                    renderGrid();
+                    healthPage.render(h, "数据到 " + dataClock(h.lastTs));
+                    mePage.refreshStats(all.size(), totalKm(), countDevices(), syncLabel());
+                    if ("sport".equals(tab)) renderSummary();
+                }
+            });
+            autoUploadGarmin(list);
+        } catch (final Cloud.AuthException ae) {
+            ui.post(new Runnable() {
+                public void run() {
+                    ((PullRoot) content).stop();
+                    sub.setText("登录失效了");
+                    showLoginAuto("登录已失效，重新登录就行");
+                }
+            });
+        } catch (final Exception e) {
+            Lg.i("mfit", "cloud fail " + e);
+            ui.post(new Runnable() {
+                public void run() {
+                    ((PullRoot) content).stop();
+                    sub.setText("读取失败：" + Say.human(e, "云端数据没读下来，等会儿再试"));
+                }
+            });
+        } finally {
+            finishLoad();
+        }
+    }
+
+    private static String sportIdentity(Run r) {
+        String sid = r.sid == null ? "" : r.sid;
+        String key = r.key == null ? (r.category == null ? "" : r.category) : r.key;
+        return sid + "|" + key + "|" + r.start;
+    }
+
+    private static boolean sameSport(Run a, Run b) {
+        if (a == null || b == null || Math.abs(a.start - b.start) > 5) return false;
+
+        boolean sidEq = a.sid != null && a.sid.length() > 0
+                && b.sid != null && b.sid.length() > 0 && a.sid.equals(b.sid);
+        boolean keyEq = a.key != null && a.key.length() > 0
+                && b.key != null && b.key.length() > 0 && a.key.equals(b.key);
+        if (sidEq || keyEq) return true;
+
+        // 云端外层 sid/key 可能和本地库口径不同；开始时间一致时再用运动大类和时长兜底。
+        if (!Run.sameFamily(a, b)) return false;
+        if (a.timer > 0 && b.timer > 0) {
+            int tol = Math.max(180, (int) (0.2 * Math.max(a.timer, b.timer)));
+            if (Math.abs(a.timer - b.timer) > tol) return false;
+        }
+        return true;
+    }
+
+    /** 混合模式：同一场运动按更新时间/版本选源，云端补缺失场次，健康按指标时间合并 */
+    private void mergeCloud(final List<Run> local) {
+        try {
+            if (!CloudStore.has(this)) {
+                Lg.i("mfit", "merge skip: cloud not logged in");
+                return;
+            }
+            Cloud cl = CloudStore.load(this);
+            if (cl == null || cl.serviceToken == null || cl.serviceToken.length() == 0) {
+                Lg.i("mfit", "merge skip: cloud token empty");
+                return;
+            }
+            long cm0 = System.currentTimeMillis();
+            CloudDb cdb = new CloudDb(cl);
+            final java.util.List<Run> cloud = new java.util.ArrayList<Run>();
+            for (java.util.Map<String, Object> row : cdb.readTableObjects("sport_report")) {
+                Run r = Run.from(row);
+                if (r != null) {
+                    r.source = "cloud";
+                    cloud.add(r);
+                }
+            }
+            for (Run x : local) x.source = "local";
+            final List<Run> merged = new ArrayList<Run>(local);
+            int cloudNewer = 0, localNewer = 0;
+            for (Run r : cloud) {
+                int hit = -1;
+                for (int i = 0; i < merged.size(); i++) {
+                    Run x = merged.get(i);
+                    if (sameSport(x, r)) { hit = i; break; }
+                }
+                if (hit < 0) {
+                    merged.add(r);
+                    continue;
+                }
+
+                Run old = merged.get(hit);
+                int cmp = Run.compareFreshness(r, old);
+                if (cmp > 0) {
+                    // 云端报告更新时替换指标，但本机逐点轨迹路径必须保留，详情页仍优先读本地文件。
+                    r.trackTs = old.trackTs;
+                    r.trackProto = old.trackProto;
+                    r.recPath = old.recPath;
+                    r.gpsPath = old.gpsPath;
+                    r.source = old.hasTrack() ? "cloud+local-track" : "cloud";
+                    merged.set(hit, r);
+                    cloudNewer++;
+                } else {
+                    localNewer++;
+                }
+            }
+            Collections.sort(merged, new Comparator<Run>() {
+                public int compare(Run a, Run c) { return Long.compare(c.start, a.start); }
+            });
+            long ch0 = System.currentTimeMillis();
+            final Health ch = Health.load(cdb);
+            final Health use = Health.mix(health, ch);
+            Cache.writeRuns(this, merged, 0);
+            Cache.writeHealth(this, use);
+            Mode.markCloud(this);
+            TrackPrefetch.start(this);
+            Lg.i("mfit", "merge local=" + local.size() + " cloud=" + cloud.size()
+                    + " -> " + merged.size() + " cloudNewer=" + cloudNewer
+                    + " localKept=" + localNewer + " healthMs=" + (System.currentTimeMillis() - ch0)
+                    + " totalMs=" + (System.currentTimeMillis() - cm0)
+                    + " cloudErr=" + (ch.err == null ? "" : ch.err));
+            ui.post(new Runnable() {
+                public void run() {
+                    all.clear();
+                    all.addAll(merged);
+                    health = use;
+                    sub.setText(all.size() + " 场 · " + String.format("%.2f", totalKm())
+                            + " km · 本地 + 云端 · 数据到 " + dataClock(use.lastTs));
+                    renderTabs();
+                    renderGrid();
+                    healthPage.render(use, "数据到 " + dataClock(use.lastTs));
+                    mePage.refreshStats(all.size(), totalKm(), countDevices(), syncLabel());
+                    if ("sport".equals(tab)) renderSummary();
+                }
+            });
+        } catch (Throwable e) {
+            Lg.i("mfit", "merge fail " + e);
+            ui.post(new Runnable() {
+                public void run() {
+                    sub.setText(all.size() + " 场 · " + String.format("%.2f", totalKm())
+                            + " km · 本地数据（云端这次没连上）");
+                }
+            });
+        }
+    }
+
+    /** 有 root：直读手机上的小米运动健康数据库，数据和逐点文件都在本地 */
+    private void loadLocal(final RootShell sh, List<Run> seed, final boolean alsoCloud) {
+        long t0 = System.currentTimeMillis();
+        final List<Run> localOut = new ArrayList<Run>();
+        ui.post(new Runnable() {
+            public void run() {
+                if (mePage != null) mePage.setSourceMode(alsoCloud ? Mode.MIX : Mode.ROOT, false);
+            }
+        });
+        // 手表型号：本地库没有设备型号字段，从系统蓝牙配对表里取（只取一次，结果落盘复用）
+        if (btName == null) btName = getSharedPreferences("mfit", MODE_PRIVATE).getString("btName", null);
+        if (btName != null && mePage != null) mePage.setDeviceName(btName);
+        if (btName == null) {
+            try {
+                String dump = sh.raw("/system/bin/dumpsys bluetooth_manager | /system/bin/grep -E '0x001F00|Watch|Band'");
+                for (String ln : dump.split("\n")) {
+                    if (ln.contains("耳机") || ln.contains("Headset") || ln.contains("AirDots")
+                            || ln.contains("Redmi Buds")) continue;
+                    int p = ln.lastIndexOf("] ");
+                    if (p <= 0) continue;
+                    String nm = ln.substring(p + 2).trim();
+                    if (nm.length() == 0) continue;
+                    btName = nm;
+                    getSharedPreferences("mfit", MODE_PRIVATE).edit()
+                            .putString("btName", nm).apply();
+                    ui.post(new Runnable() {
+                        public void run() { mePage.setDeviceName(btName); }
+                    });
+                    break;
+                }
+            } catch (Exception ignored) { }
+        }
+        try {
+            long tb0 = System.currentTimeMillis();
+            String dbPath = Server.dbPrivate(sh);
+            if (dbPath.length() == 0 || sh.size(dbPath) <= 0)
+                throw new Say.Human(rootWhy != null ? rootWhy : Server.why(sh));
+            Db db = new Db(sh, dbPath);
+            db.open();
+            long tb1 = System.currentTimeMillis();
+
+            // 先看今天有没有新记录：只读表尾几行，很快
+            long newest = 0;
+            for (Map<String, Object> row : db.readTail("sport_report", 8)) {
+                Object del = row.get("isDeleted");
+                if (del instanceof Long && ((Long) del).longValue() == 1) continue;
+                Object v = row.get("value");
+                if (!(v instanceof String)) continue;
+                try {
+                    long st = new org.json.JSONObject((String) v).optLong("start_time", 0);
+                    newest = Math.max(newest, st);
+                } catch (Exception ignored) { }
+            }
+            long cachedNewest = seed.isEmpty() ? 0 : seed.get(0).start;
+            final List<Run> base = new ArrayList<Run>(seed);
+            final boolean force = forceFull;
+            final boolean manualRevision = forceRevision;
+            forceFull = false;
+            forceRevision = false;
+            // 手表校准旧记录时 start_time 不会变；进进程后和手动下拉都复查一次最近报告。
+            final boolean revisionPass = manualRevision || !recentRevisionChecked;
+            recentRevisionChecked = true;
+            final boolean full = force || base.isEmpty() || newest > cachedNewest || revisionPass;
+            Lg.i("mfit", "stage db=" + (tb1 - tb0) + "ms tail="
+                    + (System.currentTimeMillis() - tb1) + "ms full=" + full
+                    + " revision=" + revisionPass);
+
+            if (full) {
+                long f0 = System.currentTimeMillis();
+                // 有新场次或校准复查时只读表尾几百行，按场次覆盖缓存；全量同步/首次才整表读
+                boolean inc = !force && !base.isEmpty();
+                List<Map<String, Object>> rows = inc
+                        ? db.readTail("sport_report", 300)
+                        : db.readTableObjects("sport_report");
+                long f1 = System.currentTimeMillis();
+                Map<Long, TrackIdx.File2> idx = TrackIdx.scan(sh);
+                long f2 = System.currentTimeMillis();
+                final java.util.LinkedHashMap<String, Run> merged =
+                        new java.util.LinkedHashMap<String, Run>();
+                for (Run old : base) merged.put(sportIdentity(old), old);
+                long oldestRead = Long.MAX_VALUE;
+                for (Map<String, Object> row : rows) {
+                    Object del = row.get("isDeleted");
+                    if (del instanceof Long && ((Long) del).longValue() == 1) continue;
+                    Run r = Run.from(row);
+                    if (r == null) continue;
+                    oldestRead = Math.min(oldestRead, r.start);
+                    TrackIdx.File2 f = TrackIdx.match(idx, r.start);
+                    Run old = merged.get(sportIdentity(r));
+                    if (f != null) {
+                        r.trackTs = f.ts;
+                        r.trackProto = f.proto;
+                        r.recPath = f.recordPath;
+                        r.gpsPath = f.gpsPath;
+                    } else if (old != null && !r.hasTrack()) {
+                        r.trackTs = old.trackTs;
+                        r.trackProto = old.trackProto;
+                        r.recPath = old.recPath;
+                        r.gpsPath = old.gpsPath;
+                    }
+                    merged.put(sportIdentity(r), r);
+                }
+                List<Run> list;
+                // 增量读到的还不够老，说明新记录比 300 行更多，回退整表
+                if (inc && rows.size() >= 300 && oldestRead > cachedNewest) {
+                    merged.clear();
+                    for (Map<String, Object> row : db.readTableObjects("sport_report")) {
+                        Object del = row.get("isDeleted");
+                        if (del instanceof Long && ((Long) del).longValue() == 1) continue;
+                        Run r = Run.from(row);
+                        if (r == null) continue;
+                        TrackIdx.File2 f = TrackIdx.match(idx, r.start);
+                        if (f != null) {
+                            r.trackTs = f.ts;
+                            r.trackProto = f.proto;
+                            r.recPath = f.recordPath;
+                            r.gpsPath = f.gpsPath;
+                        }
+                        merged.put(sportIdentity(r), r);
+                    }
+                }
+                list = new ArrayList<Run>(merged.values());
+                Collections.sort(list, new Comparator<Run>() {
+                    public int compare(Run a, Run c) { return Long.compare(c.start, a.start); }
+                });
+                long f3 = System.currentTimeMillis();
+                Lg.i("mfit", "full rows=" + rows.size() + " read=" + (f1 - f0)
+                        + "ms scan=" + (f2 - f1) + "ms build=" + (f3 - f2) + "ms");
+                final long ms = System.currentTimeMillis() - t0;
+                // 纯 root 模式不动本地缓存，免得把云端缓存的场次覆盖掉
+                localOut.clear();
+                localOut.addAll(list);
+                if (alsoCloud) Cache.writeRuns(MainActivity.this, list, ms);
+                ui.post(new Runnable() {
+                    public void run() {
+                        all.clear();
+                        all.addAll(list);
+                        sub.setText(all.size() + " 场 · "
+                                + String.format("%.2f", totalKm()) + " km · 数据到 "
+                                + MainActivity.this.clockText());
+                        renderTabs();
+                        renderGrid();
+                        mePage.refreshStats(all.size(), totalKm(), countDevices(), syncLabel());
+                    }
+                });
+                autoUploadGarmin(list);
+            } else {
+                autoUploadGarmin(base);
+            }
+
+            // 生理数据（心率/睡眠/血氧/体重/摄氧量/负荷）
+            long th0 = System.currentTimeMillis();
+            final Health h = Health.load(db);
+            long th1 = System.currentTimeMillis();
+            health = h;
+            if (alsoCloud) Cache.writeHealth(MainActivity.this, h);
+            long th2 = System.currentTimeMillis();
+            autoSyncWeight(h);
+            Lg.i("mfit", "local health hr=" + h.hr.size() + " spo2=" + h.spo2.size()
+                    + " steps=" + h.steps + " sleep=" + h.hasSleep + " kg=" + h.kg
+                    + " vo2=" + h.vo2max + " load=" + h.loadWeek + " err=" + h.err
+                    + " | load=" + (th1 - th0) + "ms cache=" + (th2 - th1) + "ms"
+                    + " total=" + (th2 - t0) + "ms dd=" + db.ioCount);
+            ui.post(new Runnable() {
+                public void run() {
+                    String t = MainActivity.this.clockText();
+                    ((PullRoot) content).stop();
+                    healthPage.render(h, full ? ("数据到 " + dataClock(h.lastTs)) : (t + " · 已是最新"));
+                    if (!full) {
+                        sub.setText(all.size() + " 场 · " + String.format("%.2f", totalKm())
+                                + " km · 数据到 " + dataClock(h.lastTs));
+                    }
+                    if ("sport".equals(tab)) {
+                        renderSummary();
+                        if (listPage.getVisibility() == View.VISIBLE) renderGrid();
+                    }
+                    mePage.refreshStats(all.size(), totalKm(), countDevices(), syncLabel());
+                }
+            });
+        } catch (final Exception e) {
+            // 技术细节只进 logcat：库路径、dd 原文、SELinux 上下文一律不上界面
+            String dbg;
+            try {
+                dbg = sh.ready()
+                        ? ("db=" + Server.dbPrivate(sh) + " | "
+                        + sh.raw("id; cat /proc/self/attr/current")
+                        + " | ls " + Server.DB_PRIVATE + " -> "
+                        + sh.raw("ls -l " + Server.DB_PRIVATE + "/ 2>&1"))
+                        : "(shell 未就绪)";
+            } catch (Throwable ignored) {
+                dbg = "(诊断也失败了)";
+            }
+            Lg.i("mfit", "local fail: " + e + " | " + dbg.replace('\n', ' '));
+            final String why0 = Say.match(e);
+            final String why = why0 != null ? why0 : Server.why(sh);
+            if (alsoCloud) {          // 混合模式本地读不到：直接落到云端，别把页面卡死
+                loadCloud(new ArrayList<Run>(seed), false);
+                return;
+            }
+            ui.post(new Runnable() {
+                public void run() { sub.setText(why + "\n切到「云端接入」也能用，不需要 root"); }
+            });
+        }
+        // 混合模式：本地读完后，再拿云端补本机没有的场次
+        if (alsoCloud) {
+            // 本地这次没有新记录时 localOut 是空的，但缓存里的场次照样要和云端合
+            List<Run> src = !localOut.isEmpty() ? localOut : seed;
+            if (src != null && !src.isEmpty()) mergeCloud(new ArrayList<Run>(src));
+        }
+        finishLoad();
+    }
+
     private String clockText() {
         java.util.Calendar c = java.util.Calendar.getInstance();
+        return String.format("%02d:%02d", c.get(java.util.Calendar.HOUR_OF_DAY),
+                c.get(java.util.Calendar.MINUTE));
+    }
+
+    /** 云端数据本身最新到几点（不是刷新时刻） */
+    static String dataClock(long ts) {
+        if (ts <= 0) return "—";
+        java.util.Calendar c = java.util.Calendar.getInstance();
+        c.setTimeInMillis(ts * 1000L);
         return String.format("%02d:%02d", c.get(java.util.Calendar.HOUR_OF_DAY),
                 c.get(java.util.Calendar.MINUTE));
     }
@@ -920,24 +1324,18 @@ public class MainActivity extends Activity {
 
     // ---------------- 渲染 ----------------
     private void renderTabs() {
-        tabsRow.removeAllViews();
+        if (listHeaderState == null) return;
         String[] keys = {"running", "riding", "walking", "training", "all"};
         String[] names = {"跑步", "骑行", "步行", "健身", "全部"};
+        List<FilterTab> tabs = new ArrayList<>();
         for (int i = 0; i < keys.length; i++) {
             int n = 0;
             for (Run r : all) if (pass(r, keys[i])) n++;
             if (n == 0 && !"all".equals(keys[i])) continue;
-            TextView t = Ui.pill(this, names[i] + " " + n, keys[i].equals(filter));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.rightMargin = dp(7);
-            t.setLayoutParams(lp);
-            final String k = keys[i];
-            t.setOnClickListener(new View.OnClickListener() {
-                public void onClick(View v) { filter = k; page = 60; renderTabs(); renderGrid(); }
-            });
-            tabsRow.addView(t);
+            tabs.add(new FilterTab(keys[i], names[i], n));
         }
+        listHeaderState.setTabs(tabs);
+        listHeaderState.setSelectedKey(filter);
     }
 
     // ---------------- 一级：最新一场 + 入口 ----------------
@@ -945,38 +1343,146 @@ public class MainActivity extends Activity {
         if (summaryBody == null) return;
         summaryBody.removeAllViews();
         if (all.isEmpty()) {
-            TextView e = Ui.tv(this, "还没有读到运动记录", 13, Ui.SUB, false);
-            e.setGravity(Gravity.CENTER);
-            e.setPadding(0, dp(52), 0, dp(52));
-            summaryBody.addView(e);
+            summaryBody.addView(SportCompose.emptyView(this, "还没有读到运动记录"));
         } else {
-            TextView t = Ui.tv(this, "最新一场", 12, Ui.SUB, false);
-            t.setPadding(dp(5), dp(2), 0, dp(2));
-            summaryBody.addView(t);
-            View holder = card(all.get(0));
-            if (holder instanceof FrameLayout) {
-                View tick = ((FrameLayout) holder).getChildAt(1);
-                if (tick != null) tick.setVisibility(View.GONE);   // 一级页不勾选，点进去看详情
+            Run pick = all.get(0);
+            for (int i = 0; i < all.size(); i++) {
+                Run t = all.get(i);
+                if (t.dist > 0 || t.timer >= 180) { pick = t; break; }
             }
+            final Run latest = pick;
+            RecentState st = new RecentState();
+            st.setLatest(latest);
+            st.setTotal(all.size());
+            View recent = SportCompose.recentView(this, st, new RecentActions() {
+                @Override public void openAll() { openList(); }
+                @Override public void openLatest() { DetailActivity.show(MainActivity.this, latest); }
+            });
             LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            hlp.setMargins(dp(5), 0, dp(5), dp(5));
-            holder.setLayoutParams(hlp);
-            summaryBody.addView(holder);
+            hlp.setMargins(dp(5), dp(4), dp(5), dp(7));
+            recent.setLayoutParams(hlp);
+            summaryBody.addView(recent);
         }
 
-        TextView more = Ui.btn(this, "全部 " + all.size() + " 场记录", false);
-        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
+        View stats = SportCompose.statsView(this, buildStatsState());
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        mlp.setMargins(dp(5), dp(8), dp(5), dp(8));
-        more.setLayoutParams(mlp);
-        more.setOnClickListener(new View.OnClickListener() {
-            public void onClick(View v) { openList(); }
-        });
-        summaryBody.addView(more);
+        slp.setMargins(dp(5), dp(5), dp(5), dp(7));
+        stats.setLayoutParams(slp);
+        summaryBody.addView(stats);
 
-        summaryBody.addView(statsCard());
-        if (health != null) summaryBody.addView(abilityCard());
+        View zones = SportCompose.zonesView(this, zoneSummary(), new ZoneActions() {
+            @Override public void open() {
+                startActivityForResult(
+                        new android.content.Intent(MainActivity.this, ZoneActivity.class),
+                        REQ_ZONES);
+            }
+        });
+        LinearLayout.LayoutParams zlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        zlp.setMargins(dp(5), dp(5), dp(5), dp(7));
+        zones.setLayoutParams(zlp);
+        summaryBody.addView(zones);
+
+        if (health != null) {
+            View ability = SportCompose.abilityView(this, buildAbilityState());
+            LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            alp.setMargins(dp(5), dp(5), dp(5), dp(7));
+            ability.setLayoutParams(alp);
+            summaryBody.addView(ability);
+        }
+    }
+
+    private SportStatsState buildStatsState() {
+        long totalSec = 0;
+        double totalKm = 0;
+        for (Run r : all) { totalSec += r.timer; totalKm += r.dist; }
+
+        java.util.Calendar now = java.util.Calendar.getInstance();
+        int my = now.get(java.util.Calendar.YEAR), mm = now.get(java.util.Calendar.MONTH);
+        int cnt = 0;
+        double kmNow = 0;
+        java.util.Calendar cal = java.util.Calendar.getInstance();
+        for (Run r : all) {
+            cal.setTimeInMillis(r.start * 1000L);
+            if (cal.get(java.util.Calendar.YEAR) == my && cal.get(java.util.Calendar.MONTH) == mm) {
+                cnt++;
+                kmNow += r.dist;
+            }
+        }
+
+        java.util.List<String> types = new java.util.ArrayList<>();
+        types.add("跑步 " + countType("running"));
+        types.add("骑行 " + countType("riding"));
+        types.add("步行 " + countType("walking"));
+        types.add("健身 " + countType("fitness"));
+
+        return new SportStatsState(
+                all.size(),
+                String.format(java.util.Locale.US, "%.2f", totalKm / 1000.0),
+                String.format(java.util.Locale.US, "%.0f", totalSec / 3600.0),
+                "本月 " + cnt + " 场 · " + String.format(java.util.Locale.US, "%.2f", kmNow / 1000.0) + " km",
+                types);
+    }
+
+    private SportAbilityState buildAbilityState() {
+        final FitCalc f = fitCalc();
+        String src = (f.hasLoad || f.hasPred)
+                ? "小米 VO₂ · 本地跑力模型"
+                : "小米运动健康算法";
+
+        java.util.List<SportMetric> metrics = new java.util.ArrayList<>();
+        int vo2 = health.vo2max;
+        String vo2Sub;
+        if (vo2 <= 0) {
+            vo2Sub = "无数据";
+        } else if (health.vo2Samples > 0) {
+            vo2Sub = "近30天 " + health.vo2Samples + " 次最高";
+        } else {
+            vo2Sub = "最近一次 · 等级 " + health.vo2level;
+        }
+        metrics.add(new SportMetric("最大摄氧量", vo2 > 0 ? String.valueOf(vo2) : "—",
+                "ml/kg/min", vo2Sub));
+
+        if (f.hasLoad) {
+            metrics.add(new SportMetric("当前状态", f.status, "",
+                    f.acwr > 0 ? String.format(java.util.Locale.US,
+                            "静息 %d · 急慢比 %.2f", f.rhrUsed, f.acwr) : "心率负荷"));
+            metrics.add(new SportMetric("7 天负荷", String.valueOf(Math.round(f.weekLoad)),
+                    "TRIMP", "今天 " + Math.round(f.todayLoad)));
+        } else {
+            metrics.add(new SportMetric("跑步能力", health.ability > 0 ? String.format("%.1f", health.ability) : "—",
+                    "", health.ability > 0 ? "等级 " + health.abilityLevel : "无数据"));
+            metrics.add(new SportMetric("7 天负荷", health.loadWeek > 0 ? String.valueOf(health.loadWeek) : "—",
+                    "", health.loadLevel > 0 ? "负荷等级 " + health.loadLevel : "无数据"));
+        }
+
+        java.util.List<double[]> bars = f.hasLoad ? f.trend : health.loadTrend;
+        String todayTxt = null;
+        if (bars != null && !bars.isEmpty()) {
+            todayTxt = f.hasLoad
+                    ? String.valueOf(Math.round(f.todayLoad))
+                    : (health.loadToday > 0 ? String.valueOf(health.loadToday) : "—");
+        }
+
+        java.util.List<SportPrediction> predictions = null;
+        int p5 = f.hasPred ? f.p5k : health.p5k;
+        int p10 = f.hasPred ? f.p10k : health.p10k;
+        int pH = f.hasPred ? f.pHalf : health.pHalf;
+        int pF = f.hasPred ? f.pFull : health.pFull;
+        if (p5 > 0) {
+            predictions = new java.util.ArrayList<>();
+            predictions.add(new SportPrediction("5K", p5 > 0 ? durText(p5) : "—"));
+            predictions.add(new SportPrediction("10K", p10 > 0 ? durText(p10) : "—"));
+            predictions.add(new SportPrediction("半马", pH > 0 ? durText(pH) : "—"));
+            predictions.add(new SportPrediction("全马", pF > 0 ? durText(pF) : "—"));
+        }
+
+        return new SportAbilityState(src, metrics,
+                bars != null && !bars.isEmpty() ? "每日训练负荷" : null,
+                todayTxt, bars, predictions);
     }
 
     private void openList() {
@@ -987,6 +1493,7 @@ public class MainActivity extends Activity {
         if (grid.getChildCount() == 0) renderGrid();
         ((PullRoot) content).setPage(scroll);
         if (tabWrap != null) tabWrap.setVisibility(View.GONE);   // 二级页不摆底栏
+        if (navState != null) navState.setVisible(false);
         grid.setPadding(dp(11), dp(7), dp(11), dp(14));
         updateFloat();
     }
@@ -1005,12 +1512,20 @@ public class MainActivity extends Activity {
         listPage.setVisibility(View.GONE);
         ((PullRoot) content).setPage(summaryScroll);
         if (tabWrap != null) tabWrap.setVisibility(View.VISIBLE);
+        if (navState != null) navState.setVisible(true);
         grid.setPadding(dp(11), dp(7), dp(11), dp(76));
         updateFloat();
     }
+    // ---------------- 运动页「区间设置」摘要（卡片本体在 SportCompose） ----------------
+    private String zoneSummary() {
+        String pc = HrZones.hasPace(this) ? "配速 5 档" : "配速未设";
+        return "丹尼尔斯 · " + pc + " · 最大 " + HrZones.effectiveMax(this)
+                + " / 静息 " + HrZones.effectiveRhr(this);
+    }
+
     // ---------------- 运动页「运动统计」 ----------------
     private View statsCard() {
-        LinearLayout c = new LinearLayout(this);
+        GlassCardLayout c = new GlassCardLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
         c.setBackground(Ui.glass(this, Ui.GLASS_HI, 16));
         c.setElevation(0);
@@ -1078,7 +1593,7 @@ public class MainActivity extends Activity {
 
     // ---------------- 运动页顶部的「能力状态」 ----------------
     private View abilityCard() {
-        LinearLayout c = new LinearLayout(this);
+        GlassCardLayout c = new GlassCardLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
         c.setBackground(Ui.glass(this, Ui.GLASS_HI, 16));
         c.setElevation(0);
@@ -1092,32 +1607,59 @@ public class MainActivity extends Activity {
         head.setOrientation(LinearLayout.HORIZONTAL);
         head.setGravity(Gravity.CENTER_VERTICAL);
         head.addView(Ui.dot(this));
+        final FitCalc f = fitCalc();
+        String src = (f.hasLoad || f.hasPred)
+                ? "小米 VO₂ · 本地跑力模型"
+                : "小米运动健康算法";
+
         head.addView(Ui.tv(this, "训练状态", 13.5f, Ui.TXT, true),
                 new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        head.addView(Ui.tv(this, "小米运动健康算法", 10.5f, Ui.SUB, false));
+        head.addView(Ui.tv(this, src, 10.5f, Ui.SUB, false));
         c.addView(head);
 
         LinearLayout metrics = new LinearLayout(this);
         metrics.setOrientation(LinearLayout.HORIZONTAL);
         metrics.setPadding(0, dp(10), 0, dp(2));
-        metrics.addView(metric("最大摄氧量", health.vo2max > 0 ? String.valueOf(health.vo2max) : "—",
-                "ml/kg/min", health.vo2max > 0 ? "等级 " + health.vo2level : "无数据"));
-        metrics.addView(metric("跑步能力", health.ability > 0 ? String.format("%.1f", health.ability) : "—",
-                "", health.ability > 0 ? "等级 " + health.abilityLevel : "无数据"));
-        metrics.addView(metric("7 天负荷", health.loadWeek > 0 ? String.valueOf(health.loadWeek) : "—",
-                "", health.loadLevel > 0 ? "负荷等级 " + health.loadLevel : "无数据"));
+
+        int vo2 = health.vo2max;
+        String vo2Sub;
+        if (vo2 <= 0) {
+            vo2Sub = "无数据";
+        } else if (health.vo2Samples > 0) {
+            vo2Sub = "近30天 " + health.vo2Samples + " 次最高";
+        } else {
+            vo2Sub = "最近一次 · 等级 " + health.vo2level;
+        }
+        metrics.addView(metric("最大摄氧量", vo2 > 0 ? String.valueOf(vo2) : "—",
+                "ml/kg/min", vo2Sub));
+
+        if (f.hasLoad) {
+            metrics.addView(metric("当前状态", f.status, "",
+                    f.acwr > 0 ? String.format(java.util.Locale.US,
+                            "静息 %d · 急慢比 %.2f", f.rhrUsed, f.acwr) : "心率负荷"));
+            metrics.addView(metric("7 天负荷", String.valueOf(Math.round(f.weekLoad)),
+                    "TRIMP", "今天 " + Math.round(f.todayLoad)));
+        } else {
+            metrics.addView(metric("跑步能力", health.ability > 0 ? String.format("%.1f", health.ability) : "—",
+                    "", health.ability > 0 ? "等级 " + health.abilityLevel : "无数据"));
+            metrics.addView(metric("7 天负荷", health.loadWeek > 0 ? String.valueOf(health.loadWeek) : "—",
+                    "", health.loadLevel > 0 ? "负荷等级 " + health.loadLevel : "无数据"));
+        }
         c.addView(metrics);
 
-        // 训练负荷柱状（每天的实际训练负荷）
-        if (!health.loadTrend.isEmpty()) {
+        // 训练负荷柱状：优先本地 TRIMP，算不出来再用小米的每日负荷
+        final List<double[]> bars = f.hasLoad ? f.trend : health.loadTrend;
+        if (!bars.isEmpty()) {
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
             row.setPadding(0, dp(8), 0, 0);
             row.addView(Ui.tv(this, "每日训练负荷", 11.5f, Ui.SUB, false),
                     new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-            row.addView(Ui.tv(this, "今天 " + (health.loadToday > 0 ? health.loadToday : "—"),
-                    11.5f, Ui.SUB, false));
+            String todayTxt = f.hasLoad
+                    ? String.valueOf(Math.round(f.todayLoad))
+                    : (health.loadToday > 0 ? String.valueOf(health.loadToday) : "—");
+            row.addView(Ui.tv(this, "今天 " + todayTxt, 11.5f, Ui.SUB, false));
             c.addView(row);
 
             MiniChart mc = new MiniChart(this);
@@ -1125,26 +1667,45 @@ public class MainActivity extends Activity {
             mc.setAxis(true);
             mc.setColor(0xFF2B6BE0);
             double hi = 1;
-            for (double[] p : health.loadTrend) hi = Math.max(hi, p[1]);
-            mc.setData(health.loadTrend, 0, hi * 1.15);
+            for (double[] p : bars) hi = Math.max(hi, p[1]);
+            mc.setData(bars, 0, hi * 1.15);
             LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, dp(66));
             mlp.topMargin = dp(6);
             c.addView(mc, mlp);
         }
 
-        // 成绩预测
-        if (health.p5k > 0) {
+        // 成绩预测：优先本地 VDOT，数据不足回退小米
+        int p5 = f.hasPred ? f.p5k : health.p5k;
+        int p10 = f.hasPred ? f.p10k : health.p10k;
+        int pH = f.hasPred ? f.pHalf : health.pHalf;
+        int pF = f.hasPred ? f.pFull : health.pFull;
+        if (p5 > 0) {
             LinearLayout pred = new LinearLayout(this);
             pred.setOrientation(LinearLayout.HORIZONTAL);
             pred.setPadding(0, dp(10), 0, 0);
-            pred.addView(predItem("5K", health.p5k));
-            pred.addView(predItem("10K", health.p10k));
-            pred.addView(predItem("半马", health.pHalf));
-            pred.addView(predItem("全马", health.pFull));
+            pred.addView(predItem("5K", p5));
+            pred.addView(predItem("10K", p10));
+            pred.addView(predItem("半马", pH));
+            pred.addView(predItem("全马", pF));
             c.addView(pred);
         }
         return c;
+    }
+
+    private FitCalc fitCache;
+    private long fitKey;
+
+    /** 848 场的纯本地计算很快，按「场次 + 最新开始时间」做个缓存即可 */
+    private FitCalc fitCalc() {
+        long key = (long) all.size() * 1000003L
+                + (all.isEmpty() ? 0L : all.get(0).start)
+                + (health == null ? 0L : System.identityHashCode(health) * 31L);
+        if (fitCache == null || fitKey != key) {
+            fitCache = FitCalc.compute(all, health);
+            fitKey = key;
+        }
+        return fitCache;
     }
 
     private View metric(String title, String big, String unit, String sub) {
@@ -1152,20 +1713,19 @@ public class MainActivity extends Activity {
         c.setOrientation(LinearLayout.VERTICAL);
         c.setLayoutParams(new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        c.addView(Ui.tv(this, title, 11, Ui.SUB, false));
+        TextView titleTv = Ui.tv(this, title, 11, Ui.SUB, false);
+        titleTv.setSingleLine(true);
+        c.addView(titleTv);
 
-        LinearLayout num = new LinearLayout(this);
-        num.setOrientation(LinearLayout.HORIZONTAL);
-        num.setGravity(Gravity.BOTTOM);
-        num.setPadding(0, dp(2), 0, 0);
-        num.addView(Ui.tv(this, big, 24, Ui.TXT, true));
-        if (unit.length() > 0) {
-            TextView u = Ui.tv(this, " " + unit, 9.5f, Ui.SUB, false);
-            u.setPadding(0, 0, 0, dp(4));
-            num.addView(u);
-        }
-        c.addView(num);
-        c.addView(Ui.tv(this, sub, 10.5f, Ui.SUB, false));
+        TextView valueTv = Ui.numberUnit(this, big, unit,
+                "km".equals(unit) && big.length() >= 6 ? 20 : 24, 15, false);
+        valueTv.setPadding(0, dp(2), 0, 0);
+        c.addView(valueTv, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        TextView subTv = Ui.tv(this, sub, 10.5f, Ui.SUB, false);
+        subTv.setSingleLine(true);
+        c.addView(subTv);
         return c;
     }
 
@@ -1183,6 +1743,7 @@ public class MainActivity extends Activity {
         shown.clear();
         for (Run r : all) if (pass(r, filter)) shown.add(r);
         grid.removeAllViews();
+        appendTarget = -1;
         if (shown.isEmpty()) {
             TextView e = Ui.tv(this, "这一分类下没有记录", 14, Ui.SUB, false);
             e.setGravity(Gravity.CENTER);
@@ -1191,26 +1752,36 @@ public class MainActivity extends Activity {
             updateFloat();
             return;
         }
-        int n = Math.min(shown.size(), page);
-        for (int i = 0; i < n; i++) grid.addView(card(shown.get(i)));
+        // 首屏同样分批挂载：一次组合 30 个 ComposeView 会让进入列表那一下明显掉帧
+        appendTarget = Math.min(shown.size(), page);
         updateFloat();
+        loadMoreIfNeeded();
     }
 
-    private boolean appending = false;
+    private int appendTarget = -1;
 
-    /** 划到底自动续上后面的记录，不再点按钮 */
+    /** 划到底自动续上后面的记录，不再点按钮；分批挂载避免单帧掉帧 */
     private void loadMoreIfNeeded() {
-        if (appending || grid == null || shown == null) return;
-        int cur = grid.getChildCount();
-        if (cur <= 0 || cur >= shown.size()) return;
-        appending = true;
-        try {
-            int target = Math.min(shown.size(), page + 60);
-            for (int i = cur; i < target; i++) grid.addView(card(shown.get(i)));
-            page = Math.max(page, target);
-            updateFloat();
-        } finally {
-            appending = false;
+        if (grid == null || shown == null) return;
+        if (appendTarget < 0) {
+            int cur = grid.getChildCount();
+            if (cur <= 0 || cur >= shown.size()) return;
+            appendTarget = Math.min(shown.size(), page + 60);
+        }
+        // 每帧最多挂 12 张卡，剩下的交回主线程队列，避免一次性组合 60 个 ComposeView 卡住滚动
+        int batch = 0;
+        while (grid.getChildCount() < appendTarget && batch < 12) {
+            int i = grid.getChildCount();
+            grid.addView(card(shown.get(i), true, i));
+            batch++;
+        }
+        page = Math.max(page, grid.getChildCount());
+        updateFloat();
+        if (grid.getChildCount() >= appendTarget) {
+            appendTarget = -1;
+            HighRefresh.requestTree(grid);
+        } else {
+            grid.post(this::loadMoreIfNeeded);
         }
     }
 
@@ -1228,13 +1799,33 @@ public class MainActivity extends Activity {
                         grid.getPaddingRight(), pb);
             }
         }
-        if (show) {
-            if (selN != null) selN.setText(String.valueOf(sel.size()));
-            if (floatAll != null) floatAll.setActive(selAllOn && !sel.isEmpty());
+        if (floatState != null) {
+            floatState.setAllSelected(show && selAllOn && !sel.isEmpty());
         }
     }
 
-    private View card(final Run r) {
+    private View card(final Run r, boolean selectable, final int index) {
+        final boolean on = sel.contains(r.start);
+        View v = SportCompose.recordView(this, r, on, selectable, index, new RecordCardActions() {
+            @Override public void open() {
+                DetailActivity.show(MainActivity.this, r);
+            }
+
+            @Override public void toggle(boolean selected) {
+                if (selected) sel.add(r.start); else sel.remove(r.start);
+                selAllOn = false;
+                updateFloat();
+            }
+        });
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(dp(6), dp(4), dp(6), dp(4));
+        v.setLayoutParams(lp);
+        return v;
+    }
+
+    @SuppressWarnings("unused")
+    private View cardLegacy(final Run r) {
         FrameLayout holder = new FrameLayout(this);
         LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1242,9 +1833,9 @@ public class MainActivity extends Activity {
         holder.setLayoutParams(hlp);
 
         final boolean on = sel.contains(r.start);
-        final LinearLayout c = new LinearLayout(this);
+        final GlassCardLayout c = new GlassCardLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
-        c.setBackground(on ? Ui.round(this, 0xF9FFFFFF, Ui.ORANGE_BORDER, 16)
+        c.setBackground(on ? Ui.glass(this, Ui.ORANGE_BORDER, 16)
                 : Ui.glass(this, Ui.GLASS_HI, 16));
         c.setElevation(0);
         c.setPadding(dp(14), dp(12), dp(14), dp(12));
@@ -1318,7 +1909,7 @@ public class MainActivity extends Activity {
                 tick.setText(now ? "✓" : "");
                 tick.setBackground(now ? Ui.round(MainActivity.this, Ui.PRIMARY, 0, 999)
                         : Ui.round(MainActivity.this, 0xF2FFFFFF, 0xFFC4CCD8, 999));
-                c.setBackground(now ? Ui.round(MainActivity.this, 0xF9FFFFFF, Ui.ORANGE_BORDER, 16)
+                c.setBackground(now ? Ui.glass(MainActivity.this, Ui.ORANGE_BORDER, 16)
                         : Ui.glass(MainActivity.this, Ui.GLASS_HI, 16));
                 updateFloat();
             }

@@ -18,6 +18,10 @@ import java.util.Map;
 public class Cache {
     private static final char SEP = '\u0001';
 
+    private static String healthTextCache;
+    private static long healthMtime = -1L;
+    private static long healthLength = -1L;
+
     private static File f(Context c, String name) {
         return new File(c.getFilesDir(), name);
     }
@@ -71,7 +75,9 @@ public class Cache {
             sb.append(nullStr(r.sid)).append(SEP).append(nullStr(r.key)).append(SEP)
               .append(r.rep.toString().replace('\n', ' '))
               .append(SEP).append(r.trackTs).append(SEP).append(r.trackProto)
-              .append(SEP).append(nullStr(r.recPath)).append(SEP).append(nullStr(r.gpsPath)).append('\n');
+              .append(SEP).append(nullStr(r.recPath)).append(SEP).append(nullStr(r.gpsPath))
+              .append(SEP).append(r.rowTime).append(SEP).append(r.updateTs)
+              .append(SEP).append(r.reportVersion).append('\n');
         }
         writeText(c, "runs.cache", sb.toString());
     }
@@ -99,6 +105,11 @@ public class Cache {
             r.trackProto = (int) parseLong(p[4], 0);
             r.recPath = p[5].length() == 0 ? null : p[5];
             r.gpsPath = p[6].length() == 0 ? null : p[6];
+            if (p.length >= 10) {
+                r.rowTime = Run.normalizeTs(parseLong(p[7], r.rowTime));
+                r.updateTs = Run.normalizeTs(parseLong(p[8], r.updateTs));
+                r.reportVersion = (int) parseLong(p[9], r.reportVersion);
+            }
             out.add(r);
         }
         return out;
@@ -141,7 +152,11 @@ public class Cache {
         sb.append("ability=").append(h.ability).append(SEP).append(h.abilityLevel).append(SEP).append(h.p5k)
           .append(SEP).append(h.p10k).append(SEP).append(h.pHalf).append(SEP).append(h.pFull).append('\n');
         sb.append("vitality=").append(h.vitality).append('\n');
+        sb.append("last=").append(h.lastTs).append('\n');
         writeText(c, "health.cache", sb.toString());
+        healthTextCache = null;
+        healthMtime = -1L;
+        healthLength = -1L;
     }
 
     /** {ts,val} 序列 → "ts:val,ts:val"（decimals 决定精度） */
@@ -174,8 +189,25 @@ public class Cache {
         return sb.toString();
     }
 
-    public static Health readHealth(Context c) {
-        String text = readText(c, "health.cache");
+    public static synchronized Health readHealth(Context c) {
+        File file = f(c, "health.cache");
+        long mtime = file.lastModified();
+        long length = file.length();
+        String text;
+        if (healthTextCache != null && mtime == healthMtime && length == healthLength) {
+            text = healthTextCache;
+        } else {
+            text = readText(c, "health.cache");
+            if (text != null) {
+                healthTextCache = text;
+                healthMtime = file.lastModified();
+                healthLength = file.length();
+            } else {
+                healthTextCache = null;
+                healthMtime = -1L;
+                healthLength = -1L;
+            }
+        }
         if (text == null) return null;
         Health h = new Health();
         try {
@@ -230,6 +262,8 @@ public class Cache {
                     h.pHalf = (int) parseLong(v[4], 0); h.pFull = (int) parseLong(v[5], 0);
                 } else if ("vitality".equals(k)) {
                     h.vitality = (int) parseLong(v[0], 0);
+                } else if ("last".equals(k)) {
+                    h.lastTs = parseLong(v[0], 0);
                 } else if ("weights".equals(k)) {
                     for (String s : v[0].split(",")) {
                         int ci = s.indexOf(':');
@@ -251,6 +285,12 @@ public class Cache {
                     for (double[] p : h.loadTrend) if (p[1] > 0) h.loadDaysWithValue++;
                 }
             }
+            // 老缓存没有 last：用序列里最大的时间兜底
+            if (h.lastTs <= 0) {
+                for (double[] p : h.hr) if ((long) p[0] > h.lastTs) h.lastTs = (long) p[0];
+                for (double[] p : h.spo2) if ((long) p[0] > h.lastTs) h.lastTs = (long) p[0];
+                if (h.sleepEnd > h.lastTs) h.lastTs = h.sleepEnd;
+            }
             return h;
         } catch (Exception e) {
             return null;
@@ -261,9 +301,12 @@ public class Cache {
         try { return Double.parseDouble(s.trim()); } catch (Exception e) { return 0; }
     }
 
-    public static void clear(Context c) {
+    public static synchronized void clear(Context c) {
         f(c, "runs.cache").delete();
         f(c, "health.cache").delete();
+        healthTextCache = null;
+        healthMtime = -1L;
+        healthLength = -1L;
     }
 
     public static long healthStamp(Context c) {

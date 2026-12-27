@@ -46,7 +46,7 @@ public class Vault {
             System.arraycopy(ct, 0, all, iv.length, ct.length);
             return Base64.encodeToString(all, Base64.NO_WRAP);
         } catch (Exception e) {
-            android.util.Log.w("mfit", "vault seal fail " + e.getMessage());
+            Lg.w("mfit", "vault seal fail " + e.getMessage());
             return "";
         }
     }
@@ -83,7 +83,7 @@ public class Vault {
             System.arraycopy(ct, 0, all, 4 + iv.length, ct.length);
             return all;
         } catch (Exception e) {
-            android.util.Log.w("mfit", "sealBytes fail " + e.getMessage());
+            Lg.w("mfit", "sealBytes fail " + e.getMessage());
             return null;
         }
     }

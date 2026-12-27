@@ -13,9 +13,10 @@ public class Track {
     public static class Frame {
         long ts;
         int idx;
-        double hr, cad, pace, alt, cal, steps, stride, ct, vamp, vsr, speed;
+        double hr, cad, pace, alt, cal, steps, stride, ct, vamp, vsr, speed, power;
         double lat = Double.NaN, lng = Double.NaN;
         double dist;                      // 累计距离（米）
+        double w;                         // 旧室内协议帧内原始速度/距离增量权重
         Seg seg;
     }
 
@@ -23,8 +24,21 @@ public class Track {
         long resume;
         double dist, dur, alt0;
         double count;
+        int flag;                       // 段头状态字节（proto22/23 偏移12）
         boolean gpsOnly;
         List<double[]> pts = new ArrayList<double[]>(); // hr,cad,alt,spd
+    }
+
+    /**
+     * 官方分段（小米“分段/计圈”）在逐点序列上的闭区间。
+     * 来源是 record 里的独立段块：长距离自动圈（如每 5km）、间歇工作/休息组、手动圈或暂停断点。
+     */
+    public static class Lap {
+        public int f0, f1;              // harness 下标闭区间
+        public long startTs, endTs;
+        public int timerSec;
+        public double dist;
+        public int trigger;             // FIT lap_trigger：2=距离自动圈，0=手动/训练组
     }
 
     public static class Gpt {
@@ -39,6 +53,8 @@ public class Track {
     public double totalDist;
     public int timer;
     public int elapsed;
+    /** 官方分段；仅当 record 含 ≥2 个有效距离段时非空，否则导出层回退到整公里自动切圈。 */
+    public List<Lap> laps;
 
     // 曲线（抽样后）
     public double[] t, mtArr, hr, pace, alt, cad, spd, stride, ct, vamp, vsr;
@@ -91,6 +107,7 @@ public class Track {
                 s.alt0 = f32(buf, o);
                 long count = u32(buf, o + 4);
                 s.resume = u32(buf, o + 8);
+                s.flag = (int) u8(buf, o + 12);
                 s.dist = u32(buf, o + 13);
                 s.dur = u32(buf, o + 17);
                 o += 23;
@@ -110,6 +127,7 @@ public class Track {
             }
             return segs;
         }
+        if (out.recProto == 3) return decodeIndoorFixed(buf, out);
         if (out.recProto != 22) return segs;
 
         int vlen = 7, off = 8 + vlen;
@@ -130,16 +148,22 @@ public class Track {
         }
 
         int o = off;
+        int per = 0;                       // 每个点占的字节数（按有效字段算）
+        for (Object[] f : present) per += (Integer) f[1];
         while (n - o >= 27) {
             Seg s = new Seg();
             s.alt0 = f32(buf, o);
             long count = u32(buf, o + 4);
             s.resume = u32(buf, o + 8);
+            s.flag = (int) u8(buf, o + 12);
             s.dist = u32(buf, o + 13);
             s.dur = u32(buf, o + 17);
             o += 27;
+            // 文件被截断或字段表异常时，别按坏掉的 count 一路读到缓冲区外
+            if (count <= 0 || per <= 0 || count > 200000L || o + count * per > n) break;
             for (int p = 0; p < count; p++) {
                 double hr = 0, cad = 0, alt = 0, stride = 0, ct = 0, vamp = 0, vsr = 0, cal = 0, steps = 0;
+                double pace = 0, runPower = 0;
                 for (Object[] f : present) {
                     String[] nm = (String[]) f[0];
                     int sz = (Integer) f[1];
@@ -162,14 +186,105 @@ public class Track {
                             case "verticalStrideRatio": vsr = v; break;
                             case "newCalories": cal = v; break;
                             case "newSteps": steps = v; break;
+                            case "pace": pace = v; break;
+                            case "runningPower": runPower = v; break;
                             default: break;
                         }
                     }
                 }
-                s.pts.add(new double[]{hr, cad, alt, 0, stride, ct, vamp, vsr, cal, steps});
+                s.pts.add(new double[]{hr, cad, alt, 0, stride, ct, vamp, vsr, cal, steps,
+                        pace, runPower});
             }
             segs.add(s);
         }
+        return segs;
+    }
+
+    // 旧室内跑步定长记录（实测 v9 / proto 3）：8B 文件头 + 汇总/圈信息块，其后为每秒 18B 帧。
+    // 已确认帧内偏移：步幅 cm@0、步频@6、心率@16；无累计距离与帧时间戳，时间从起始秒按帧序推算。
+    private static final int IF_LEN = 18, IF_STRIDE = 0, IF_CAD = 6, IF_HR = 16, IF_SPD = 17;
+
+    private static boolean indoorFieldOk(byte[] b, int o) {
+        int st = (int) u8(b, o + IF_STRIDE);
+        int ca = (int) u8(b, o + IF_CAD);
+        int hr = (int) u8(b, o + IF_HR);
+        return (st == 0 || (st >= 80 && st <= 240))
+                && (ca == 0 || (ca >= 60 && ca <= 210))
+                && (hr == 0 || (hr >= 50 && hr <= 210));
+    }
+
+    private static boolean indoorStrong(byte[] b, int o) {
+        int n = 0;
+        int st = (int) u8(b, o + IF_STRIDE);
+        int ca = (int) u8(b, o + IF_CAD);
+        int hr = (int) u8(b, o + IF_HR);
+        if (st >= 80 && st <= 240) n++;
+        if (ca >= 60 && ca <= 210) n++;
+        if (hr >= 50 && hr <= 210) n++;
+        return n >= 2;
+    }
+
+    private static List<Seg> decodeIndoorFixed(byte[] buf, Track out) {
+        List<Seg> segs = new ArrayList<Seg>();
+        int n = buf.length;
+        if (n < 8 + IF_LEN * 40) return segs;
+
+        // 枚举 18 种对齐相位，选“真实运动帧”最多的；要求数量与覆盖率都足够，避免把其它结构误当秒帧。
+        int bestPh = -1, bestStrong = 0;
+        for (int ph = 0; ph < IF_LEN; ph++) {
+            int cnt = 0;
+            for (int o = ph; o + IF_LEN <= n; o += IF_LEN) {
+                if (indoorFieldOk(buf, o) && indoorStrong(buf, o)) cnt++;
+            }
+            if (cnt > bestStrong) { bestStrong = cnt; bestPh = ph; }
+        }
+        int estFrames = n / IF_LEN;
+        if (bestPh < 0 || bestStrong < 40 || bestStrong < estFrames * 0.5) return segs;
+
+        int first = -1, last = -1;
+        for (int o = bestPh; o + IF_LEN <= n; o += IF_LEN) {
+            if (indoorFieldOk(buf, o) && indoorStrong(buf, o)) {
+                if (first < 0) first = o;
+                last = o;
+            }
+        }
+        if (first < 0) return segs;
+
+        Seg s = new Seg();
+        s.resume = out.startTs;
+        s.dist = 0;
+        int bad = 0;
+        int o = first;
+        while (o <= last && o + IF_LEN <= n) {
+            if (indoorFieldOk(buf, o)) {
+                int hr = (int) u8(buf, o + IF_HR);
+                int ca = (int) u8(buf, o + IF_CAD);
+                int st = (int) u8(buf, o + IF_STRIDE);
+                int sp = (int) u8(buf, o + IF_SPD);
+                // 末位 sp 为设备逐秒速度/距离增量（实测约 0.1m/s 或分米），仅作相对权重，总量由官方距离锚定
+                s.pts.add(new double[]{hr, ca, 0, 0, st, 0, 0, 0, 0, 0, 0, 0, sp});
+                o += IF_LEN;
+                bad = 0;
+            } else {
+                // 个别坏帧/段头：先按帧长跳过；连续异常则在小窗口内重新同步到下一个强帧。
+                bad++;
+                if (bad > 3) {
+                    int nx = -1;
+                    for (int q = o + 1; q + IF_LEN <= n && q <= o + 72; q++) {
+                        if (indoorFieldOk(buf, q) && indoorStrong(buf, q)) { nx = q; break; }
+                    }
+                    if (nx < 0 || nx > last) break;
+                    o = nx;
+                    bad = 0;
+                } else {
+                    o += IF_LEN;
+                }
+            }
+        }
+        if (s.pts.size() < 40) return segs;
+        s.count = s.pts.size();
+        s.dur = s.pts.size();
+        segs.add(s);
         return segs;
     }
 
@@ -178,6 +293,23 @@ public class Track {
         if (buf == null || buf.length < 9) return pts;
         out.gpsVer = (int) u8(buf, 5);
         int o;
+        if (out.gpsVer == 2) {
+            // 旧版 GPS：9 字节文件头，之后定长 18 字节：
+            // u32 时间 + f32 经度 + f32 纬度 + f32 海拔 + u16 速度(cm/s)
+            o = 9;
+            for (int q = o; q + 18 <= buf.length; q += 18) {
+                Gpt g = new Gpt();
+                g.ts = u32(buf, q);
+                g.lng = f32(buf, q + 4);
+                g.lat = f32(buf, q + 8);
+                g.alt = f32(buf, q + 12);
+                g.spd = u16(buf, q + 16) / 100.0;
+                if (!(g.lng > -180 && g.lng < 180 && g.lat > -90 && g.lat < 90)) continue;
+                if (g.ts < 1_500_000_000L || g.ts > 2_000_000_000L) continue;
+                pts.add(g);
+            }
+            return pts;
+        }
         if (out.gpsVer == 3) {
             o = 9;
             int n3 = (buf.length - o) / 26;
@@ -232,8 +364,62 @@ public class Track {
         return (a.length % 2 == 1) ? a[m] : (a[m - 1] + a[m]) / 2;
     }
 
-    /** 解码并分析；recBuf/gpsBuf 为空时返回 null */
+    /**
+     * 把 proto22/23 的独立段块整理成导出用 lap 区间。段块来自手表的自动距离圈、
+     * 间歇训练组、手动圈或暂停恢复；短时间无距离的暂停占位块不单独成圈，长休息组保留。
+     */
+    private static void buildOfficialLaps(List<Frame> frames, Track out) {
+        out.laps = null;
+        int n = frames.size();
+        if (n < 40 || (out.recProto != 22 && out.recProto != 23)) return;
+
+        List<Lap> laps = new ArrayList<Lap>();
+        int i = 0;
+        while (i < n) {
+            Seg sg = frames.get(i).seg;
+            int j = i, move = 0;
+            while (j + 1 < n && frames.get(j + 1).seg == sg) {
+                j++;
+                Frame hj = frames.get(j);
+                if (hj.speed > 0.05 || hj.cad > 0) move++;
+            }
+            Frame f0 = frames.get(i), f1 = frames.get(j);
+            double dStart = (i == 0) ? 0.0 : frames.get(i - 1).dist;
+            double dSeg = Math.max(0, f1.dist - dStart);
+            int spanN = j - i + 1;
+            int dur = (int) Math.round(sg.dur);
+            if (dur <= 0) dur = Math.max(1, (int) (f1.ts - f0.ts) + 1);
+
+            // 仅过滤几秒~几十秒、无距离且几乎无运动帧的暂停/静止占位；长休息（训练组）保留。
+            boolean pauseChip = dSeg < 1.0 && spanN <= 30 && move < Math.max(3, spanN / 4) && dur <= 40;
+            if (!pauseChip) {
+                if (sg.dist > 1 && Math.abs(sg.dist - dSeg) > Math.max(30, sg.dist * 0.1)) dSeg = sg.dist;
+                Lap lp = new Lap();
+                lp.f0 = i;
+                lp.f1 = j;
+                lp.startTs = f0.ts;
+                lp.endTs = f1.ts;
+                lp.timerSec = dur;
+                lp.dist = dSeg;
+                double nearKm = Math.round(dSeg / 1000.0) * 1000.0;
+                lp.trigger = (dSeg >= 800 && Math.abs(dSeg - nearKm) <= 25) ? 2 : 0;
+                laps.add(lp);
+            }
+            i = j + 1;
+        }
+        if (laps.size() >= 2) out.laps = laps;
+    }
+
+    /** 解码并分析；rec/gps 为空时返回 null */
     public static Track analyze(byte[] recBuf, byte[] gpsBuf) {
+        return analyze(recBuf, gpsBuf, 0, 0);
+    }
+
+    /**
+     * @param extDist 外部官方（可能已校准）总距离（米）。旧室内协议段头无距离时用于锚定累计里程；0 表示不锚定。
+     * @param extTimer 官方总时长（秒），仅用于汇总口径兜底。
+     */
+    public static Track analyze(byte[] recBuf, byte[] gpsBuf, double extDist, int extTimer) {
         if (recBuf == null && gpsBuf == null) return null;
         Track out = new Track();
         List<Seg> segs = decodeRecord(recBuf, out);
@@ -256,6 +442,9 @@ public class Track {
                     f.stride = p[4]; f.ct = p[5]; f.vamp = p[6]; f.vsr = p[7];
                     f.cal = p[8]; f.steps = p[9];
                 }
+                if (p.length > 10) f.pace = p[10];
+                if (p.length > 11) f.power = p[11];
+                if (p.length > 12) f.w = p[12];
                 frames.add(f);
             }
         }
@@ -304,17 +493,28 @@ public class Track {
         boolean bikeSpeed = (out.recProto == 23);
         for (Frame f : frames) {
             Gpt g = gpsAt(gpts, gts, cum, f.ts);
-            double speed;
-            if (bikeSpeed && f.speed > 0.3) speed = f.speed;
-            else if (g != null && g.spd > 0.2) speed = g.spd;
-            else if (f.pace >= 100 && f.pace <= 3000) speed = 1000 / f.pace;
-            else speed = 0;
-            if (speed > 15) speed = 0;
+            double ds = gpsDistSpeed(gts, cum, f.ts);
+            double speed = 0;
+            if (bikeSpeed) {
+                // 旧骑行协议自带速度（0.1km/h），优先使用；异常时退回 GPS 位移
+                if (f.speed > 0.3 && f.speed <= 25) speed = f.speed;
+                else if (ds > 0.2 && ds <= 25) speed = ds;
+                else if (g != null && g.spd > 0.2 && g.spd <= 25) speed = g.spd;
+            } else {
+                // 跑步/步行：手表逐点 pace（秒/km）与距离同源，最可信；
+                // 其次用相邻 GPS 位移差分；GPS 瞬时速度字段在 v5 上口径不稳，仅最后兜底。
+                if (f.pace >= 120 && f.pace <= 1800) {
+                    double ps = 1000.0 / f.pace;
+                    if (ps <= 12) speed = ps;
+                }
+                if (speed <= 0 && ds > 0.2 && ds <= 12) speed = ds;
+                if (speed <= 0 && g != null && g.spd > 0.2 && g.spd <= 12) speed = g.spd;
+            }
             f.speed = speed;
             if (g != null) { f.lat = g.lat; f.lng = g.lng; }
         }
 
-        // 按段分配距离（速度加权）
+        // 按段分组
         List<Seg> order = new ArrayList<Seg>();
         List<List<Frame>> groups = new ArrayList<List<Frame>>();
         for (Frame h : frames) {
@@ -322,18 +522,125 @@ public class Track {
             if (i < 0) { order.add(h.seg); groups.add(new ArrayList<Frame>()); i = order.size() - 1; }
             groups.get(i).add(h);
         }
+
+        // 段头距离全部缺失（旧室内 p3）时，用外部官方/校准总距离锚定，避免累计距离为 0、无法计圈。
+        boolean fileDistMissing = true;
+        for (Seg sg0 : order) if (sg0.dist > 1) { fileDistMissing = false; break; }
+        final boolean anchor = fileDistMissing && extDist > 100;
+
+        // 第一遍：计算每段距离权重。p3 优先用帧内速度/距离增量字段 w（间隔缺失按步频门控插值），
+        // 其它协议沿用瞬时速度；都没有时退化为均匀权重。
+        List<double[]> weights = new ArrayList<double[]>();
+        double[] segW = new double[order.size()];
+        double globalW = 0;
+        for (int si = 0; si < order.size(); si++) {
+            List<Frame> rows = groups.get(si);
+            int m = rows.size();
+            double[] w = new double[m];
+            double wsum = 0;
+            boolean useRaw = anchor && out.recProto == 3;
+            int rawN = 0;
+            if (useRaw) {
+                for (int i = 0; i < m; i++) if (rows.get(i).w > 0) rawN++;
+                useRaw = rawN >= Math.max(20, m / 10);
+            }
+            if (useRaw) {
+                for (int i = 0; i < m; i++) w[i] = rows.get(i).w;
+                // 跑步中设备隔帧输出速度：步频仍在但该秒为 0 时，用相邻有效值短缺口插值；真正停步(cad=0)保留 0。
+                int last = -1;
+                for (int i = 0; i < m; i++) {
+                    if (w[i] > 0) { last = i; continue; }
+                    Frame h = rows.get(i);
+                    if (h.cad <= 0) continue;
+                    int next = -1;
+                    for (int j = i + 1; j <= Math.min(m - 1, i + 3); j++) if (w[j] > 0) { next = j; break; }
+                    if (last >= 0 && i - last <= 3) {
+                        if (next > 0) w[i] = w[last] + (w[next] - w[last]) * (i - last) / (next - last);
+                        else w[i] = w[last];
+                    } else if (next > 0) {
+                        w[i] = w[next];
+                    }
+                }
+                // 3 点滑动平均抑制单帧尖峰，并把异常大值压到运动中位的 3 倍
+                List<Double> pos = new ArrayList<Double>();
+                for (double x : w) if (x > 0) pos.add(x);
+                double cap = 0, rawMed = 0;
+                if (!pos.isEmpty()) {
+                    Double[] arr = pos.toArray(new Double[0]);
+                    Arrays.sort(arr);
+                    rawMed = arr[arr.length / 2];
+                    cap = rawMed * 3.0;
+                }
+                double[] sm = new double[m];
+                for (int i = 0; i < m; i++) {
+                    double s = 0; int c = 0;
+                    for (int j = Math.max(0, i - 1); j <= Math.min(m - 1, i + 1); j++) { s += w[j]; c++; }
+                    sm[i] = s / c;
+                    if (cap > 0 && sm[i] > cap) sm[i] = cap;
+                }
+                w = sm;
+                // 平滑后仍为 0 的跑步丢点按典型速度补齐（同一 k17 量纲）；真正停步(cad=0)保持 0。
+                for (int i = 0; i < m; i++) {
+                    if (w[i] <= 0 && rows.get(i).cad > 0 && rawMed > 0) w[i] = rawMed;
+                }
+            }
+            for (int i = 0; i < m; i++) {
+                Frame h = rows.get(i);
+                if (!useRaw) {
+                    if (h.speed > 0.05) w[i] = h.speed;
+                    else if (h.cad > 0 && h.stride > 0) w[i] = h.cad * h.stride;
+                    else w[i] = 0.05;
+                }
+                wsum += w[i];
+            }
+            if (wsum <= 0) {
+                Arrays.fill(w, 1.0);
+                wsum = m;
+            }
+            weights.add(w);
+            segW[si] = wsum;
+            globalW += wsum;
+        }
+
+        // 第二遍：按权重分配段距离；锚定模式下用未取整增量回填逐秒速度/配速。
         double acc = 0;
         for (int si = 0; si < order.size(); si++) {
             List<Frame> rows = groups.get(si);
+            double[] w = weights.get(si);
+            double wsum = segW[si];
             double total = order.get(si).dist;
-            double wsum = 0;
-            double[] w = new double[rows.size()];
-            for (int i = 0; i < rows.size(); i++) { w[i] = Math.max(rows.get(i).speed, 0.05); wsum += w[i]; }
-            if (wsum == 0) wsum = 1;
+            if (anchor) {
+                total = extDist * (globalW > 0 ? segW[si] / globalW : 1.0 / order.size());
+                order.get(si).dist = total;
+            }
             double a = 0;
             for (int i = 0; i < rows.size(); i++) {
                 a += total * w[i] / wsum;
-                rows.get(i).dist = Math.round((acc + Math.min(a, total)) * 10) / 10.0;
+                double curRaw = acc + Math.min(a, total);
+                rows.get(i).dist = Math.round(curRaw * 10) / 10.0;
+            }
+            if (anchor) {
+                // 设备约每 1~2 秒才给一次距离/速度增量，逐秒差分会把间隔噪声放大成配速尖峰。
+                // 累计距离仍逐帧精确（计圈/总量不受影响），显示与导出速度改用约 21 秒居中窗口斜率。
+                int m2 = rows.size(), W = 10;
+                for (int i = 0; i < m2; i++) {
+                    int j1 = Math.max(0, i - W), j2 = Math.min(m2 - 1, i + W);
+                    double dd = Math.max(0, rows.get(j2).dist - rows.get(j1).dist);
+                    long dt = rows.get(j2).ts - rows.get(j1).ts;
+                    if (dt <= 0) dt = Math.max(1, j2 - j1);
+                    double sp = dd / dt;
+                    if (sp > 12) sp = 12;
+                    Frame h = rows.get(i);
+                    double pc = sp > 0.05 ? 1000.0 / sp : 0;
+                    if (pc >= 150 && pc <= 1200) {
+                        h.speed = sp;
+                        h.pace = pc;
+                    } else {
+                        // 真停步/极端抖动不画成 20 分开外的尖峰，配速曲线在此断开
+                        h.speed = 0;
+                        h.pace = 0;
+                    }
+                }
             }
             acc += total;
         }
@@ -343,6 +650,7 @@ public class Track {
         if (!frames.isEmpty()) {
             out.elapsed = (int) (frames.get(frames.size() - 1).ts - out.startTs + 1);
         }
+        buildOfficialLaps(frames, out);
 
         // 海拔平滑
         int K = 29;
@@ -421,6 +729,17 @@ public class Track {
                 out.spd[i] = Math.round(win.get(win.size() / 2) * 10) / 10.0;
             }
         }
+        // 配速同样做 5 点中值滤波（配速是速度倒数，中值更抗瞬时尖峰），0 为断线不参与
+        for (int i = 0; i < cnt; i++) {
+            if (!(out.pace[i] > 0)) continue;
+            List<Double> win = new ArrayList<Double>();
+            for (int j = Math.max(0, i - 2); j <= Math.min(cnt - 1, i + 2); j++)
+                if (out.pace[j] > 0) win.add(out.pace[j]);
+            if (win.size() >= 3) {
+                java.util.Collections.sort(win);
+                out.pace[i] = Math.round(win.get(win.size() / 2));
+            }
+        }
 
         // 地图轨迹（最多 2000 点）
         if (!frames.isEmpty()) {
@@ -451,6 +770,26 @@ public class Track {
         for (int j : cand) if (Math.abs(gts[j] - ts) < Math.abs(gts[best] - ts)) best = j;
         if (Math.abs(gts[best] - ts) > 3) return null;
         return pts.get(best);
+    }
+
+    /** 用相邻 GPS 累计距离差/时间差算瞬时位移速度（m/s），比设备瞬时速度字段更贴近距离 */
+    private static double gpsDistSpeed(long[] gts, double[] cum, long ts) {
+        int n = gts.length;
+        if (n < 2 || cum == null || cum.length != n) return 0;
+        int lo = 0, hi = n;
+        while (lo < hi) {
+            int mid = (lo + hi) >> 1;
+            if (gts[mid] < ts) lo = mid + 1; else hi = mid;
+        }
+        int i = lo;
+        if (i <= 0) i = 1;
+        if (i >= n) i = n - 1;
+        for (int j = i; j > 0 && j >= i - 3; j--) {
+            long dt = gts[j] - gts[j - 1];
+            double dd = cum[j] - cum[j - 1];
+            if (dt >= 1 && dt <= 5 && dd >= 0 && dd < 50) return dd / dt;
+        }
+        return 0;
     }
 
     private static double avg(List<Double> v) {

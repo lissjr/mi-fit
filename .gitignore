@@ -14,3 +14,16 @@ local.properties
 # 系统
 .DS_Store
 Thumbs.db
+
+# Gradle 与自定义构建输出
+.gradle/
+gradle-build/
+
+# IDE
+.idea/
+*.iml
+
+# 本地数据与备份
+*.tar
+*.tar.gz
+*.bak
